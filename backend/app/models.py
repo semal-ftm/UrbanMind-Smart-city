@@ -1,0 +1,198 @@
+"""Pydantic schemas shared by the REST API, the WebSocket protocol and the agents."""
+from __future__ import annotations
+
+import time
+from typing import Any, Literal, Optional
+
+from pydantic import BaseModel, Field
+
+IncidentType = Literal["road_accident", "building_fire", "power_outage", "traffic_congestion", "compound"]
+TargetKind = Literal["building", "road", "power_zone", "junction"]
+AgentState = Literal["idle", "active", "processing", "completed", "failed", "unavailable"]
+
+
+def now() -> float:
+    return time.time()
+
+
+# ---------- City state sent by the browser simulation ----------
+class Road(BaseModel):
+    id: int
+    x1: float
+    z1: float
+    x2: float
+    z2: float
+    w: float
+    len: float
+    major: bool = False
+    one_way: int = 0
+    a: str
+    b: str
+    kind: Optional[str] = None
+    bridge: bool = False
+
+
+class Junction(BaseModel):
+    id: str
+    x: float
+    z: float
+    phase: str = ""
+    mode: str = "auto"
+
+
+class Facility(BaseModel):
+    id: str
+    type: str
+    name: str
+    zone: Optional[str] = None
+    x: float
+    z: float
+
+
+class PowerZone(BaseModel):
+    id: str
+    substation: str
+    powered: bool = True
+    supplies: list[str] = Field(default_factory=list)
+
+
+class Building(BaseModel):
+    id: str
+    x: float
+    z: float
+    w: float
+    d: float
+    h: float = 0
+    rot: float = 0
+    type: str = ""
+
+
+class CityStatic(BaseModel):
+    source: str = "threejs"
+    roads: list[Road]
+    junctions: list[Junction]
+    facilities: list[Facility]
+    power_zones: list[PowerZone]
+    buildings: list[Building] = Field(default_factory=list)
+
+
+class Vehicle(BaseModel):
+    id: str
+    kind: str
+    road: int
+    t: float
+    sign: int = 1
+    x: float
+    z: float
+    speed: float
+    service: Optional[str] = None
+    ambient: bool = False
+
+
+class SignalState(BaseModel):
+    id: str
+    phase: str
+    mode: str = "auto"
+
+
+class Telemetry(BaseModel):
+    sim_time: float = 0
+    vehicles: list[Vehicle] = Field(default_factory=list)
+    signals: list[SignalState] = Field(default_factory=list)
+    closures: list[int] = Field(default_factory=list)
+
+
+# ---------- Incidents ----------
+class Target(BaseModel):
+    kind: TargetKind
+    id: str
+    name: Optional[str] = None
+    # Optional exact point the operator clicked (world x/z). For roads it must lie on the segment.
+    x: Optional[float] = None
+    z: Optional[float] = None
+
+
+class IncidentRequest(BaseModel):
+    type: IncidentType
+    target: Target
+    severity: int = Field(3, ge=1, le=5)
+    note: Optional[str] = Field(None, max_length=280)
+
+
+class Location(BaseModel):
+    """A target resolved against the city state: it exists, and these are its real coordinates."""
+    kind: TargetKind
+    id: str
+    name: str
+    x: float
+    z: float
+    zone: Optional[str] = None
+    road_id: Optional[int] = None
+    facility_type: Optional[str] = None
+
+
+class Observation(BaseModel):
+    id: str
+    source: Literal["simulated", "telemetry", "cctv"] = "simulated"
+    simulated: bool = True
+    kind: IncidentType
+    location: Location
+    severity: int = 3
+    confidence: float = 1.0
+    evidence: dict[str, Any] = Field(default_factory=dict)
+    observed_at: float = Field(default_factory=now)
+    note: Optional[str] = None
+
+
+class Incident(BaseModel):
+    id: str
+    type: IncidentType
+    status: Literal["detected", "coordinating", "awaiting_specialists", "closed", "failed"] = "detected"
+    location: Location
+    components: list[dict[str, Any]] = Field(default_factory=list)
+    severity: int = 3
+    observations: list[str] = Field(default_factory=list)
+    state_version: int = 0
+    required_agents: list[str] = Field(default_factory=list)
+    summary: Optional[str] = None
+    summary_source: Optional[Literal["template", "llm"]] = None
+    created_at: float = Field(default_factory=now)
+    updated_at: float = Field(default_factory=now)
+
+
+# ---------- Monitoring ----------
+class AgentInfo(BaseModel):
+    name: str
+    title: str
+    category: str
+    agent_type: str
+    phase: str
+    implemented: bool
+    responsibilities: str
+    status: AgentState = "idle"
+    task: Optional[str] = None
+    summary: Optional[str] = None
+    incident_id: Optional[str] = None
+    updated_at: float = Field(default_factory=now)
+
+
+class AgentMessage(BaseModel):
+    id: str
+    incident_id: Optional[str]
+    sender: str
+    recipient: str
+    kind: Literal["inform", "request", "delegate", "report", "notice"]
+    content: str
+    data: dict[str, Any] = Field(default_factory=dict)
+    ts: float = Field(default_factory=now)
+
+
+class ToolCall(BaseModel):
+    id: str
+    incident_id: Optional[str]
+    agent: str
+    tool: str
+    args: dict[str, Any] = Field(default_factory=dict)
+    status: Literal["running", "ok", "error"] = "running"
+    result: Any = None
+    ts: float = Field(default_factory=now)

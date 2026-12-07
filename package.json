@@ -1,0 +1,8 @@
+{
+  "name": "urbanmind-lahore-digital-city",
+  "version": "0.31.0",
+  "private": true,
+  "type": "module",
+  "scripts": {"start": "node server.mjs", "test": "node verify.cjs && node verify-audio.cjs"},
+  "dependencies": {"three": "0.160.1"}
+}

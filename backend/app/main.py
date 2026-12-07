@@ -1,0 +1,208 @@
+"""FastAPI application: REST API + WebSocket for the UrbanMind-X agent backend (Phase A).
+
+Run from the backend folder:  python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from contextlib import asynccontextmanager
+from typing import Any, Optional
+
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import ValidationError
+
+from .adapters.threejs import ThreeJsAdapter
+from .agents.coordinator import CoordinatorAgent
+from .agents.registry import SPECS
+from .agents.vision import VisionAgent
+from .bus import EventBus
+from .config import Settings, load_settings
+from .db import Database
+from .incidents import IncidentService
+from .llm import LLMProvider
+from .memory import KINDS, MemoryHub
+from .models import CityStatic, IncidentRequest, Telemetry
+from .runtime import AgentRuntime
+from .state import CityState, UnknownTarget
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("urbanmind")
+PROTOCOL_VERSION = 1
+
+
+class Services:
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self.db = Database(settings.database_path)
+        self.bus = EventBus(self.db)
+        self.memory = MemoryHub(self.db)
+        self.runtime = AgentRuntime(self.bus, self.memory)
+        self.state = CityState()
+        self.adapter = ThreeJsAdapter()
+        self.llm = LLMProvider(settings)
+        self.vision = VisionAgent(self.state, self.memory.for_agent("vision"))
+        self.coordinator = CoordinatorAgent(self.state, self.runtime, self.memory.for_agent("coordinator"), self.llm)
+        self.memory.read_working = self.coordinator.read_working
+        self.incidents = IncidentService(self.state, self.bus, self.db, self.runtime, self.vision, self.coordinator)
+
+    def hello(self) -> dict[str, Any]:
+        return {"protocol": PROTOCOL_VERSION, "agents": [a.model_dump() for a in self.runtime.agents.values()],
+                "state": self.state.summary(), "adapter": self.adapter.describe(), "llm": self.llm.describe(),
+                "incidents": [i.model_dump() for i in self.incidents.incidents.values()],
+                "recent": list(self.bus.recent)[-120:]}
+
+
+def create_app(settings: Optional[Settings] = None) -> FastAPI:
+    settings = settings or load_settings()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.svc = Services(settings)
+        summary = asyncio.create_task(_summary_loop(app))
+        log.info("UrbanMind-X backend ready; LLM: %s", app.state.svc.llm.describe())
+        yield
+        summary.cancel()
+        await app.state.svc.incidents.drain()
+        app.state.svc.db.close()
+
+    app = FastAPI(title="UrbanMind-X agent backend", version="0.1.0-phaseA", lifespan=lifespan)
+    app.add_middleware(CORSMiddleware, allow_origins=list(settings.allowed_origins), allow_methods=["GET", "POST"],
+                       allow_headers=["Content-Type"])
+
+    def svc() -> Services:
+        return app.state.svc
+
+    # ---------- REST ----------
+    @app.get("/api/health")
+    async def health():
+        s = svc()
+        return {"status": "ok", "phase": "A", "llm": s.llm.describe(), "city_loaded": s.state.loaded,
+                "state_version": s.state.version, "clients": len(s.bus.clients)}
+
+    @app.get("/api/agents")
+    async def agents():
+        s = svc()
+        return [{**a.model_dump(), "contract": {"inputs": SPECS[a.name].inputs, "outputs": SPECS[a.name].outputs,
+                                                 "activation": SPECS[a.name].activation, "tools": SPECS[a.name].tools}}
+                for a in s.runtime.agents.values()]
+
+    @app.get("/api/state")
+    async def state():
+        return {**svc().state.summary(), "adapter": svc().adapter.describe()}
+
+    @app.get("/api/roads/{road_id}")
+    async def road(road_id: int):
+        s = svc()
+        if road_id not in s.state.roads:
+            raise HTTPException(404, "Unknown road")
+        return {**s.state.roads[road_id].model_dump(), "load": s.vision.road_evidence(road_id)}
+
+    @app.get("/api/incidents")
+    async def incidents():
+        return [i.model_dump() for i in svc().incidents.incidents.values()]
+
+    @app.get("/api/incidents/{incident_id}")
+    async def incident(incident_id: str):
+        s = svc()
+        inc = s.incidents.incidents.get(incident_id)
+        if not inc:
+            raise HTTPException(404, "Unknown incident")
+        return {"incident": inc.model_dump(), "timeline": s.db.events(incident_id)}
+
+    @app.post("/api/incidents", status_code=201)
+    async def create_incident(req: IncidentRequest):
+        try:
+            return await svc().incidents.report(req)
+        except UnknownTarget as exc:
+            raise HTTPException(422, str(exc))
+
+    @app.post("/api/incidents/{incident_id}/close")
+    async def close_incident(incident_id: str):
+        inc = await svc().incidents.close(incident_id)
+        if not inc:
+            raise HTTPException(404, "Unknown incident")
+        return inc.model_dump()
+
+    @app.get("/api/memory/{agent}")
+    async def memory(agent: str, incident_id: Optional[str] = None):
+        if agent not in SPECS:
+            raise HTTPException(404, "Unknown agent")
+        return {**await svc().memory.for_agent(agent).snapshot(incident_id), "kinds": KINDS}
+
+    # ---------- WebSocket ----------
+    @app.websocket("/ws")
+    async def ws_endpoint(ws: WebSocket):
+        origin = ws.headers.get("origin")
+        if origin and origin not in settings.allowed_origins:
+            await ws.close(code=4403)
+            return
+        await ws.accept()
+        s = svc()
+        s.bus.clients.add(ws)
+        s.adapter.connected_clients = len(s.bus.clients)
+        await ws.send_text(json.dumps({"type": "hello", "data": s.hello()}, default=str))
+        try:
+            while True:
+                raw = await ws.receive_text()
+                await _handle(s, ws, raw)
+        except WebSocketDisconnect:
+            pass
+        finally:
+            s.bus.clients.discard(ws)
+            s.adapter.connected_clients = len(s.bus.clients)
+
+    return app
+
+
+async def _reply(ws: WebSocket, type_: str, data: dict[str, Any], ref: Any = None) -> None:
+    await ws.send_text(json.dumps({"type": type_, "data": data, "ref": ref}, default=str))
+
+
+async def _handle(s: Services, ws: WebSocket, raw: str) -> None:
+    try:
+        msg = json.loads(raw)
+        kind, data, ref = msg.get("type"), msg.get("data") or {}, msg.get("ref")
+    except (json.JSONDecodeError, AttributeError):
+        await _reply(ws, "error", {"message": "Malformed message"})
+        return
+    try:
+        if kind == "city.static":
+            summary = s.state.load_static(CityStatic.model_validate(data))
+            s.memory.for_agent("coordinator").set_fact("city_summary", {k: summary[k] for k in
+                                                       ("roads", "intersections", "junctions", "facilities", "power_zones", "buildings")})
+            s.memory.for_agent("coordinator").set_fact("facilities", [f.model_dump() for f in s.state.facilities.values()])
+            s.memory.for_agent("coordinator").set_fact("power_zones", [p.model_dump() for p in s.state.power_zones.values()])
+            await _reply(ws, "city.ack", summary, ref)
+            await s.bus.publish("state.summary", summary, persist=False)
+        elif kind == "city.telemetry":
+            version = s.state.ingest(Telemetry.model_validate(data))
+            s.vision.learn()
+            await _reply(ws, "telemetry.ack", {"version": version}, ref)
+        elif kind == "incident.create":
+            result = await s.incidents.report(IncidentRequest.model_validate(data))
+            await _reply(ws, "incident.result", result, ref)
+        elif kind == "incident.close":
+            inc = await s.incidents.close(str(data.get("id")))
+            await _reply(ws, "incident.closed", {"id": data.get("id"), "found": inc is not None}, ref)
+        elif kind == "ping":
+            await _reply(ws, "pong", {"version": s.state.version}, ref)
+        else:
+            await _reply(ws, "error", {"message": f"Unknown message type {kind!r}"}, ref)
+    except (ValidationError, UnknownTarget) as exc:
+        await _reply(ws, "error", {"message": str(exc)[:600], "for": kind}, ref)
+
+
+async def _summary_loop(app: FastAPI) -> None:
+    while True:
+        await asyncio.sleep(5)
+        try:
+            s = app.state.svc
+            await s.bus.publish("state.summary", s.state.summary(), persist=False)
+        except Exception:  # keep the loop alive; the next tick retries
+            log.exception("state summary failed")
+
+
+app = create_app()

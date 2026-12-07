@@ -1,0 +1,54 @@
+"""Contracts for the eight agents: role, inputs, outputs, activation conditions and tools.
+
+`implemented` reflects the code that exists today. Agents that are not implemented are never shown as
+working; the coordinator records that their delegation is deferred.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True)
+class AgentSpec:
+    name: str
+    title: str
+    category: str
+    agent_type: str
+    phase: str
+    implemented: bool
+    responsibilities: str
+    inputs: tuple[str, ...] = field(default_factory=tuple)
+    outputs: tuple[str, ...] = field(default_factory=tuple)
+    activation: str = ""
+    tools: tuple[str, ...] = field(default_factory=tuple)
+
+
+SPECS: dict[str, AgentSpec] = {s.name: s for s in [
+    AgentSpec("vision", "Vision Agent", "perception", "Reactive, learning-based", "A", True,
+              "Turns simulated observations and live telemetry into validated, de-duplicated incident detections.",
+              ("simulated observations", "vehicle telemetry"), ("detections", "duplicate notices"),
+              "Every observation; every telemetry update (baseline learning).",
+              ("resolve_target", "road_telemetry", "active_incident_index")),
+    AgentSpec("coordinator", "Coordinator Agent", "orchestration", "Deliberative, hierarchical", "A", True,
+              "Keeps the shared incident state, decides which specialists to activate, collects and reconciles proposals.",
+              ("detections", "specialist proposals"), ("delegations", "candidate plan", "summary"),
+              "Every new incident.", ("activation_rules", "city_context", "resolve_conflicts", "llm.explain")),
+    AgentSpec("traffic", "Traffic Agent", "traffic", "Utility-based", "B", False,
+              "Reads counts, densities, queues and signal states; proposes signal phases with delay and priority utility.",
+              ("telemetry", "signal states"), ("signal-phase proposals",), "Incidents on or near roads and junctions."),
+    AgentSpec("routing", "Routing Agent", "routing", "Search-based", "B", False,
+              "Builds the road graph and finds feasible routes, alternatives and arrival times around blocked roads.",
+              ("road graph", "closures"), ("routes", "ETAs"), "Dispatch or diversion needed."),
+    AgentSpec("emergency", "Emergency Agent", "response", "Goal-based", "B", False,
+              "Tracks emergency units and proposes the nearest suitable available unit by route travel time.",
+              ("units", "routes"), ("dispatch proposals",), "Incidents needing a response unit."),
+    AgentSpec("energy", "Energy Agent", "energy", "Rule- and goal-based", "C", False,
+              "Tracks power zones and dependencies; proposes safe isolation or restoration protecting hospitals.",
+              ("power zones", "dependencies"), ("isolation / restoration proposals",), "Power faults or fires in powered buildings."),
+    AgentSpec("knowledge", "Knowledge Agent", "knowledge", "Knowledge-based", "C", False,
+              "Maintains the city knowledge graph (RDF ontology) and retrieves grounded facts and safety rules.",
+              ("city state", "local documents"), ("facts", "rules"), "Any incident that needs grounded facts."),
+    AgentSpec("evaluator", "Evaluator Agent", "evaluation", "Feedback-based adaptive", "C", False,
+              "After execution, failure or timeout, compares predicted and observed outcomes and stores verified results.",
+              ("predictions", "observed results"), ("evaluations", "verified episodes"), "After execution, failure or timeout."),
+]}

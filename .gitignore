@@ -1,0 +1,19 @@
+# Secrets and local environment
+.env
+**/.env
+.venv/
+**/.venv/
+
+# Python / test caches
+__pycache__/
+.pytest_cache/
+
+# Local databases and runtime data
+*.db
+backend/data/
+
+# Node / OS / editor
+node_modules/
+.DS_Store
+Thumbs.db
+.vscode/

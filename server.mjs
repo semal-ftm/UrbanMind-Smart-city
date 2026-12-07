@@ -1,0 +1,14 @@
+import http from 'node:http';
+import {readFile} from 'node:fs/promises';
+import {fileURLToPath} from 'node:url';
+import {dirname,join} from 'node:path';
+import {spawn} from 'node:child_process';
+const root=dirname(fileURLToPath(import.meta.url));
+const routes={'/':['index.html','text/html; charset=utf-8'],'/index.html':['index.html','text/html; charset=utf-8'],'/vendor/three.module.min.js':['vendor/three.module.min.js','text/javascript; charset=utf-8']};
+for(const name of ['minar','streetmodels','mughal','publicrealm','realism','market','graphics','climate','life','sound','architecture','region','fleet','navigation','signals','mobility','environment','districts','ambience','focus','markers','activity','billboard','agents'])routes['/'+name+'.js']=[name+'.js','text/javascript; charset=utf-8'];
+for(const name of ['surfaces','facades','faces'])routes['/assets/'+name+'.jpg']=['assets/'+name+'.jpg','image/jpeg'];
+routes['/assets/canopy.webp']=['assets/canopy.webp','image/webp'];
+routes['/assets/clouds.png']=['assets/clouds.png','image/png'];
+const server=http.createServer(async(req,res)=>{try{const path=new URL(req.url,'http://localhost').pathname;const entry=routes[path];if(!entry){res.writeHead(404);return res.end('Not found');}const data=await readFile(join(root,entry[0]));res.writeHead(200,{'Content-Type':entry[1],'Cache-Control':'no-cache'});res.end(data);}catch(e){res.writeHead(503);res.end('Missing dependency. Run npm install in the project folder.');}});
+const port=Number(process.env.PORT||8080);
+server.listen(port,'127.0.0.1',()=>{const url='http://127.0.0.1:'+port;console.log('Lahore city: '+url);if(process.platform==='win32'){spawn('cmd.exe',['/c','start','',url],{stdio:'ignore',detached:true}).unref();}});
