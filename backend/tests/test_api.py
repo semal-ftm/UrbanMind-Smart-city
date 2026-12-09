@@ -25,8 +25,8 @@ def test_health_and_agents(app):
         assert health["status"] == "ok" and health["city_loaded"] is False and health["llm"]["available"] is False
         agents = client.get("/api/agents").json()
         assert len(agents) == 8
-        assert {a["name"] for a in agents if a["implemented"]} == {"vision", "coordinator", "traffic", "routing", "emergency"}
-        assert all(a["status"] == "unavailable" for a in agents if not a["implemented"])
+        assert all(a["implemented"] for a in agents)   # Phase C: all eight agents
+        assert all(a["status"] == "idle" for a in agents)
 
 
 def test_incident_before_city_is_rejected(app):
@@ -64,8 +64,11 @@ def test_websocket_flow(app):
             assert final["summary_source"] == "template"
             statuses = {(m["data"]["name"], m["data"]["status"]) for m in seen if m["type"] == "agent.status"}
             assert ("coordinator", "completed") in statuses and ("traffic", "completed") in statuses
-            assert ("knowledge", "unavailable") in statuses
-            assert ("energy", "unavailable") not in statuses  # not needed for a road accident
+            assert ("knowledge", "completed") in statuses
+            assert not any(n == "energy" for n, _ in statuses)  # not needed for a road accident
+            # The Knowledge Agent grounded the accident in the graph and found the rules for it.
+            grounded = [m for m in seen if m["type"] == "agent.message" and m["data"]["sender"] == "knowledge"]
+            assert grounded and "R7_MedicalResponse" in grounded[0]["data"]["data"]["rules"]
 
             # The same accident again is suppressed as a duplicate.
             ws.send_json({"type": "incident.create", "ref": 4,
@@ -101,11 +104,12 @@ def test_compound_emergency_components(app):
         assert r.status_code == 201
         inc = r.json()["incident"]
         assert [c["type"] for c in inc["components"]] == ["building_fire", "road_accident", "power_outage"]
-        for _ in range(50):
+        # The Energy Agent waits up to 3 s for telemetry to show the outage (none is sent here).
+        for _ in range(100):
             state = client.get(f"/api/incidents/{inc['id']}").json()["incident"]
             if state["status"] != "coordinating" and state["status"] != "detected":
                 break
-            time.sleep(0.05)
+            time.sleep(0.1)
         assert set(state["required_agents"]) == {"traffic", "routing", "emergency", "energy", "knowledge"}
 
 

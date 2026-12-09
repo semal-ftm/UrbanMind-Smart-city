@@ -27,6 +27,17 @@ The on-screen arrow pad, next to the left panel, does the same as the keys: hold
 
 **Performance.** New city tiles are built within a few milliseconds per frame, and the shadow map is redrawn a few times a second rather than every frame while tiles stream in. Parsed colours are cached. The look of the city is unchanged.
 
+## V40 power and learning (Phase C)
+
+Phase C adds three agents: **Knowledge**, **Energy** and **Evaluator**.
+
+- **Knowledge Agent** keeps an RDF knowledge graph of the city: facilities, power zones, tie lines between substations, junctions and incidents, plus 10 safety rules (ontology in `backend/app/knowledge/urbanmind.ttl`). Other agents ask it which rules apply and which critical facilities are affected.
+- **Energy Agent**, for a **power outage**: the zone really goes dark in the city (lights off, its signals turn into all-way stops). The agent proposes backup generators for its hospitals, then back-feeding the zone from a neighbouring substation through a tie line. The tie line glows, and the zone lights up again.
+- **Energy Agent**, for a **building fire**: the supply to the building is isolated before water is used (yellow-black hazard ring). A hospital gets its backup generator first.
+- **Evaluator Agent** compares predictions with what the simulation reported: unit arrival time, timeouts, failed actions, and a verdict when the incident is closed. It also tunes the Routing Agent's travel-time estimates from real arrivals. See the new **Evaluations** tab in the AI Agent Monitor.
+
+All of these still pass the policy gate and your approval, like Phase B. **Close** repairs the fault and undoes every power action.
+
 ## V38 agent response (Phase B)
 
 Phase B adds the Emergency, Routing and Traffic agents. Agents **only propose** actions. Every proposal passes the backend's rule-based policy gate, and then waits for the operator's **Approve** or **Reject** in the AI Agent Monitor. Approved actions are applied to the browser simulation by **response.js**:

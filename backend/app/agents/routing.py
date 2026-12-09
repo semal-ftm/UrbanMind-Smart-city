@@ -45,6 +45,8 @@ class RoutingAgent:
         self._serial = -1
         self._edges: list[tuple[str, str, int, int]] = []  # (from node, to node, road id, direction)
         self._xy: dict[str, tuple[float, float]] = {}
+        # Phase C: set by the Evaluator Agent from observed arrivals (observed / predicted travel time).
+        self.calibration = 1.0
 
     # ---------- graph ----------
     def drivable(self, road_id: int) -> bool:
@@ -136,6 +138,12 @@ class RoutingAgent:
         best["dest"] = {"road": dest_road, "s": round(dest_s, 1), "sign": best.get("dest_sign", best["steps"][-1]["sign"])}
         if alternatives and best["nodes"]:
             best["alternatives"] = self._alternatives(g, best, start_road, start_sign, start_left, dest_road, alternatives)
+        # The free-flow estimate, scaled by what the Evaluator Agent learned from real arrivals.
+        best["eta_raw_s"] = best["eta_s"]
+        if self.calibration != 1.0:
+            best["eta_s"] = round(best["eta_s"] * self.calibration, 1)
+            for alt in best.get("alternatives", []):
+                alt["eta_s"] = round(alt["eta_s"] * self.calibration, 1)
         return best
 
     def _from_nodes(self, g, nodes, start_road, start_sign, start_left, dest_road, dest_sign, along) -> dict[str, Any]:
@@ -231,7 +239,7 @@ class RoutingAgent:
             proposals.append({
                 "agent": self.name, "type": "set_route", "resource": f"route:{u['id']}",
                 "params": {"unit": u["id"], "steps": route["steps"], "nodes": route["nodes"], "dest": route["dest"],
-                           "eta_s": route["eta_s"], "length_m": route["length_m"], "alternatives": alts},
+                           "eta_s": route["eta_s"], "eta_raw_s": route["eta_raw_s"], "length_m": route["length_m"], "alternatives": alts},
                 "priority": 5, "utility": round(-route["eta_s"], 1),
                 "rationale": f"Fastest of {1 + len(alts)} route(s): {route['length_m']:.0f} m over {len(route['steps'])} road segments, "
                              f"ETA {route['eta_s']:.0f} s" + (f" (next best {alts[0]['eta_s']:.0f} s)." if alts else "."),

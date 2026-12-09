@@ -1,4 +1,4 @@
-"""FastAPI application: REST API + WebSocket for the UrbanMind-X agent backend (Phase B).
+"""FastAPI application: REST API + WebSocket for the UrbanMind-X agent backend (Phase C).
 
 Run from the backend folder:  python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 """
@@ -10,13 +10,17 @@ import logging
 from contextlib import asynccontextmanager
 from typing import Any, Optional
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import PlainTextResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import ValidationError
 
 from .adapters.threejs import ThreeJsAdapter
 from .agents.coordinator import CoordinatorAgent
 from .agents.emergency import EmergencyAgent
+from .agents.energy import EnergyAgent
+from .agents.evaluator import EvaluatorAgent
+from .agents.knowledge import KnowledgeAgent, QueryError
 from .agents.registry import SPECS
 from .agents.routing import RoutingAgent
 from .agents.traffic import TrafficAgent
@@ -35,7 +39,7 @@ from .state import CityState, UnknownTarget
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("urbanmind")
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 
 
 class Services:
@@ -52,13 +56,20 @@ class Services:
         self.routing = RoutingAgent(self.state, self.memory.for_agent("routing"))
         self.emergency = EmergencyAgent(self.state, self.runtime, self.memory.for_agent("emergency"), self.routing)
         self.traffic = TrafficAgent(self.state, self.runtime, self.memory.for_agent("traffic"), self.routing)
+        self.knowledge = KnowledgeAgent(self.state, self.runtime, self.memory.for_agent("knowledge"))
+        self.energy = EnergyAgent(self.state, self.runtime, self.memory.for_agent("energy"), self.knowledge)
+        self.evaluator = EvaluatorAgent(self.bus, self.runtime, self.memory.for_agent("evaluator"), self.routing)
         self.coordinator = CoordinatorAgent(self.state, self.runtime, self.memory.for_agent("coordinator"), self.llm,
-                                            team={"emergency": self.emergency, "routing": self.routing, "traffic": self.traffic})
+                                            team={"emergency": self.emergency, "routing": self.routing, "traffic": self.traffic,
+                                                  "knowledge": self.knowledge, "energy": self.energy})
         self.memory.read_working = self.coordinator.read_working
         self.incidents = IncidentService(self.state, self.bus, self.db, self.runtime, self.vision, self.coordinator)
         self.executor = Executor(self.bus, self.runtime, self.adapter, self.routing, self.emergency,
-                                 incident=lambda i: self.incidents.incidents.get(i), on_incident_change=self.incidents.publish)
+                                 incident=lambda i: self.incidents.incidents.get(i), on_incident_change=self.incidents.publish,
+                                 energy=self.energy, knowledge=self.knowledge)
+        self.executor.evaluator = self.evaluator
         self.incidents.executor = self.executor
+        self.incidents.evaluator = self.evaluator
         self.tasks: set[asyncio.Task] = set()
 
     def spawn(self, coro) -> None:
@@ -72,6 +83,8 @@ class Services:
                 "incidents": [i.model_dump() for i in self.incidents.incidents.values()],
                 "actions": [a.model_dump() for a in self.executor.actions.values()],
                 "approval_mode": self.executor.approval_mode,
+                "evaluations": [e.model_dump() for e in self.evaluator.evaluations.values()],
+                "knowledge": self.knowledge.stats(), "eta_calibration": self.routing.calibration,
                 "recent": list(self.bus.recent)[-120:]}
 
 
@@ -88,7 +101,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         await app.state.svc.incidents.drain()
         app.state.svc.db.close()
 
-    app = FastAPI(title="UrbanMind-X agent backend", version="0.2.0-phaseB", lifespan=lifespan)
+    app = FastAPI(title="UrbanMind-X agent backend", version="0.3.0-phaseC", lifespan=lifespan)
     app.add_middleware(CORSMiddleware, allow_origins=list(settings.allowed_origins), allow_methods=["GET", "POST"],
                        allow_headers=["Content-Type"])
 
@@ -99,7 +112,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     @app.get("/api/health")
     async def health():
         s = svc()
-        return {"status": "ok", "phase": "B", "approval_mode": s.executor.approval_mode, "llm": s.llm.describe(), "city_loaded": s.state.loaded,
+        return {"status": "ok", "phase": "C", "approval_mode": s.executor.approval_mode, "llm": s.llm.describe(), "city_loaded": s.state.loaded,
                 "state_version": s.state.version, "clients": len(s.bus.clients)}
 
     @app.get("/api/agents")
@@ -164,6 +177,33 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     async def policy():
         return {"rules": POLICY_RULES, "approval_mode": svc().executor.approval_mode}
 
+    # ---------- Phase C: knowledge graph and evaluations ----------
+    @app.get("/api/knowledge")
+    async def knowledge():
+        s = svc()
+        rules = s.knowledge.query("SELECT ?rule ?label ?comment WHERE { ?rule a um:SafetyRule ; rdfs:label ?label ; rdfs:comment ?comment } ORDER BY ?rule")
+        return {"stats": s.knowledge.stats(), "safety_rules": rules, "namespace": "https://urbanmind-x.local/ontology#"}
+
+    @app.get("/api/knowledge/graph.ttl", response_class=PlainTextResponse)
+    async def knowledge_graph():
+        s = svc()
+        with s.knowledge._lock:
+            return PlainTextResponse(s.knowledge.graph.serialize(format="turtle"), media_type="text/turtle")
+
+    @app.post("/api/knowledge/query")
+    async def knowledge_query(query: str = Body(..., embed=True)):
+        try:
+            rows = await asyncio.to_thread(svc().knowledge.query, query)
+        except QueryError as exc:
+            raise HTTPException(400, str(exc))
+        return {"rows": rows, "count": len(rows)}
+
+    @app.get("/api/evaluations")
+    async def evaluations(incident_id: Optional[str] = None):
+        s = svc()
+        return {"eta_calibration": s.routing.calibration,
+                "evaluations": [e.model_dump() for e in s.evaluator.evaluations.values() if not incident_id or e.incident_id == incident_id]}
+
     @app.get("/api/memory/{agent}")
     async def memory(agent: str, incident_id: Optional[str] = None):
         if agent not in SPECS:
@@ -215,6 +255,7 @@ async def _handle(s: Services, ws: WebSocket, raw: str) -> None:
                                                        ("roads", "intersections", "junctions", "facilities", "power_zones", "buildings")})
             s.memory.for_agent("coordinator").set_fact("facilities", [f.model_dump() for f in s.state.facilities.values()])
             s.memory.for_agent("coordinator").set_fact("power_zones", [p.model_dump() for p in s.state.power_zones.values()])
+            summary = {**summary, "knowledge": await asyncio.to_thread(s.knowledge.build)}
             await _reply(ws, "city.ack", summary, ref)
             await s.bus.publish("state.summary", summary, persist=False)
         elif kind == "city.telemetry":

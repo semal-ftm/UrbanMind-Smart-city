@@ -1,6 +1,6 @@
-# UrbanMind-X agent backend (Phase B)
+# UrbanMind-X agent backend (Phase C)
 
-A Python service that the existing Three.js city connects to. It receives the city's state and runs five agents on operator-triggered (simulated) incidents: Vision, Coordinator, Emergency, Routing and Traffic. It streams every agent status, message, tool call and action to the AI Agent Monitor in the browser.
+A Python service that the existing Three.js city connects to. It receives the city's state and runs eight agents on operator-triggered (simulated) incidents: Vision, Coordinator, Emergency, Routing, Traffic, Knowledge, Energy and Evaluator. It streams every agent status, message, tool call and action to the AI Agent Monitor in the browser.
 
 Agents only **propose** actions. Each proposal goes through the same path:
 
@@ -72,6 +72,11 @@ app/
     emergency.py   Emergency Agent (unit registry, fastest available unit, no double assignment)
     routing.py     Routing Agent (directed road graph, Dijkstra, Yen alternatives, detour check)
     traffic.py     Traffic Agent (signal priority utility, road closure, congestion green)
+    knowledge.py   Knowledge Agent (RDFLib graph: ontology + city facts, read-only SPARQL)
+    energy.py      Energy Agent (hospital backup power, back-feed over tie lines, isolation before firefighting)
+    evaluator.py   Evaluator Agent (arrival / timeout / failure / close evaluations, ETA calibration)
+  knowledge/
+    urbanmind.ttl  ontology (TBox) and the 10 safety rules
   adapters/
     base.py        SimulationAdapter protocol
     threejs.py     browser simulation adapter (sends approved actions, waits for acknowledgements)
@@ -141,7 +146,43 @@ The Coordinator's `respond` node runs these three in dependency order.
 - `operator` (default): nothing runs until you click Approve.
 - `auto`: actions that pass the policy gate run straight away. The monitor asks you to confirm before switching to it.
 
-The Energy, Knowledge and Evaluator agents (Phase C) are registered and show as **unavailable**. The Coordinator records each delegation to them as *deferred*.
+## Agents in Phase C
+
+**Knowledge Agent** (`agents/knowledge.py`)
+- Builds an RDFLib graph from the ontology (`knowledge/urbanmind.ttl`) and the city the browser sends: facilities, power zones (with building counts), tie lines between substations up to 4 km apart, signal junctions, and each incident.
+- Grounds every incident: it adds the incident to the graph, then answers with SPARQL which safety rules apply (`rdfs:subClassOf*`, so a hospital is also a critical facility), which critical facilities are in the zone and which tie lines exist. The Coordinator puts the rules in its context.
+- Queries are read-only: only SELECT and ASK are accepted.
+
+**Energy Agent** (`agents/energy.py`)
+- Power outage: `backup_power` for each hospital in the zone (rule R2), then `backfeed_zone` from the healthy neighbour with the shortest free tie line (R4).
+- Building fire: `isolate_power` for the building (R1). For a hospital, `backup_power` first (R3). Substations are never isolated (R9).
+
+**Evaluator Agent** (`agents/evaluator.py`)
+- Arrival: compares the unit's actual travel time with the predicted ETA (good within 25%, acceptable within 60%).
+- Timeout: no arrival after 3× the ETA (at least 90 s).
+- Failure: an action the simulation refused.
+- Close: proposed / executed / blocked / rejected / failed counts, mean time to execute, power restoration time, and a verdict.
+- Feedback: the median of observed / raw-predicted travel time over the last 20 arrivals (at least 3, clamped to 0.6–2.0) becomes the Routing Agent's ETA calibration factor. It is stored in procedural memory.
+
+**Safety rules in the ontology:**
+
+| Rule | Meaning |
+|---|---|
+| R1 | Isolate a burning building's power before water. |
+| R2 | Hospitals in a dark zone get backup power. |
+| R3 | A hospital's backup must run before its supply is isolated. |
+| R4 | Restore a dark zone by back-feeding from a healthy neighbour. |
+| R5 | Dark signals work as all-way stops. |
+| R6 | Never close a bridge. |
+| R7 | Medical response for accidents. |
+| R8 | Fire response for building fires. |
+| R9 | Never isolate a substation. |
+| R10 | A compound emergency gets every rule of its components. |
+
+**Policy gate additions:**
+- `backup_power`: the facility exists, is a hospital, and isn't already on backup.
+- `backfeed_zone`: both zones exist, the target zone is dark, the source zone is healthy and not already feeding another zone, and the tie line exists and is at most 4 km.
+- `isolate_power`: the target exists, isn't a substation, and isn't already isolated. A hospital needs its backup first: a pending backup is enough at proposal, but it must be running at execution.
 
 ## WebSocket protocol (`/ws`)
 
@@ -150,7 +191,7 @@ The Energy, Knowledge and Evaluator agents (Phase C) are registered and show as 
 | Message | Contents |
 |---|---|
 | `city.static` | Roads, junctions, facilities, power zones and buildings. Sent once per connection. |
-| `city.telemetry` | Vehicles, signals and closures. About once a second. |
+| `city.telemetry` | Vehicles, signals, closures and the power state (zones, back-feeds, backups, isolations). About once a second. |
 | `incident.create` | `{type, target:{kind,id,name,x,z}, severity}` |
 | `incident.close` | `{id}` |
 | `action.decide` | `{incident_id, action_ids (empty = all waiting), decision: approve or reject}` |
@@ -175,6 +216,7 @@ The Energy, Knowledge and Evaluator agents (Phase C) are registered and show as 
 | `action.proposed`, `action.approved`, `action.rejected`, `action.executing`, `action.executed`, `action.failed`, `action.updated`, `action.released` | Action lifecycle. Each carries the action with its policy checks. |
 | `action.execute` | Sent only to the simulation tab: apply an approved action. |
 | `approval.mode` | The approval mode changed. |
+| `evaluation.created` | The Evaluator wrote an evaluation. |
 | `error` | A message was rejected. |
 
 ## REST
@@ -193,10 +235,15 @@ The Energy, Knowledge and Evaluator agents (Phase C) are registered and show as 
 | `GET /api/actions?incident_id=` | Actions with their status and policy checks. |
 | `POST /api/incidents/{id}/actions/approve` or `.../reject` | Decide all waiting actions. |
 | `GET /api/policy` | Policy gate rules and the approval mode. |
+| `GET /api/knowledge` | Knowledge graph size and the safety rules. |
+| `GET /api/knowledge/graph.ttl` | The whole graph as Turtle. |
+| `POST /api/knowledge/query` | `{query}`: a read-only SPARQL SELECT or ASK. |
+| `GET /api/evaluations?incident_id=` | Evaluations and the current ETA calibration. |
 
-## Known limitations (Phase B)
+## Known limitations (Phase C)
 
-- **Fire and outage responses are partial:** a fire gets a fire engine with a route and signal priority. Power isolation, hospital backup power and fire-scene actions need the Energy agent (Phase C).
+- **Simple power model:** each zone is one circle around its substation, and a tie line can carry a whole zone. There are no load flows or line capacities.
+- **No document retrieval yet:** the Knowledge Agent answers only from the graph, not from local documents.
 - **One simulation tab:** actions go to the browser tab that last sent the city. Other tabs only watch.
 - **Arrival times use wall-clock time:** they become inaccurate if the browser tab is paused or throttled.
 - **Simulated incidents only:** they come from the scenario controls. No video or CCTV processing.
@@ -215,10 +262,10 @@ The Energy, Knowledge and Evaluator agents (Phase C) are registered and show as 
 - The full road-accident response.
 - The hospital power-dependency check moves to Phase C with the Energy agent.
 
-**Phase C**
-- Energy, Knowledge (RDFLib ontology, local document retrieval) and Evaluator agents.
-- Persistent working-memory checkpoints.
+**Phase C** (done, except where noted)
+- Energy, Knowledge (RDFLib ontology) and Evaluator agents.
 - Fire and power-outage scenarios end to end.
+- Not done yet: local document retrieval and persistent working-memory checkpoints.
 
 **Phase D**
 - SUMO/TraCI adapter as the authoritative simulator.

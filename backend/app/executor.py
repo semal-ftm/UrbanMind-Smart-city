@@ -25,18 +25,22 @@ from .policy import RULES as POLICY_RULES, PolicyGate, passed
 from .runtime import AgentRuntime
 
 log = logging.getLogger("urbanmind.executor")
-ORDER = {"dispatch_unit": 0, "set_route": 1, "close_road": 2, "signal_priority": 3}
+ORDER = {"dispatch_unit": 0, "set_route": 1, "backup_power": 2, "isolate_power": 3, "close_road": 4, "backfeed_zone": 5,
+         "signal_priority": 6}
+ENERGY = ("backup_power", "backfeed_zone", "isolate_power")
 MAX_REROUTES = 6
 
 
 class Executor:
     def __init__(self, bus: EventBus, runtime: AgentRuntime, adapter, routing: RoutingAgent, emergency: EmergencyAgent,
-                 incident: Callable[[str], Optional[Incident]], on_incident_change: Callable[[Incident], Any]):
+                 incident: Callable[[str], Optional[Incident]], on_incident_change: Callable[[Incident], Any],
+                 energy=None, knowledge=None):
         self.bus, self.runtime, self.adapter, self.routing, self.emergency = bus, runtime, adapter, routing, emergency
         self.incident, self.on_incident_change = incident, on_incident_change
         self.actions: dict[str, Action] = {}
         self.approval_mode = "operator"   # or "auto"
-        self.gate = PolicyGate(routing.city, routing, emergency, incident, lambda: list(self.actions.values()))
+        self.gate = PolicyGate(routing.city, routing, emergency, incident, lambda: list(self.actions.values()), energy, knowledge)
+        self.evaluator = None   # Phase C: set by the app; told about arrivals, failures and timeouts
         self._lock = asyncio.Lock()
         self._reroutes: dict[str, int] = {}
         runtime.memory.for_agent("coordinator").set_rule("policy_gate", POLICY_RULES)
@@ -57,6 +61,12 @@ class Executor:
             return f"route for {p.get('unit')} ({p.get('length_m', 0):.0f} m)"
         if a.type == "signal_priority":
             return f"green {p.get('axis')} at {p.get('junction')}" + (f" for {p['unit']}" if p.get("unit") else "")
+        if a.type == "backup_power":
+            return f"backup generator at {p.get('name')}"
+        if a.type == "backfeed_zone":
+            return f"back-feed zone {p.get('zone')} from {p.get('from_zone')}"
+        if a.type == "isolate_power":
+            return f"isolate supply to {p.get('name')}"
         return f"close road {p.get('road')}"
 
     # ---------- proposals ----------
@@ -120,11 +130,32 @@ class Executor:
                 await self._signal(a)
             elif a.type == "close_road":
                 await self._simple(a, {"type": "close_road", "road": a.params["road"]})
+            elif a.type in ENERGY:
+                await self._simple(a, {"type": a.type, **a.params})
+                if a.status == "executed":
+                    await self._energy_done(a)
 
     async def _fail(self, a: Action, why: str) -> None:
         a.status, a.result = "failed", why
         await self._publish("action.failed", a, why)
         await self.runtime.message("executor", "coordinator", "notice", f"Not executed: {self.describe(a)} - {why}.", a.incident_id, {"action": a.id})
+        if self.evaluator:
+            await self.evaluator.failure(a, self.describe(a))
+
+    async def _energy_done(self, a: Action) -> None:
+        """Tell the Energy Agent, and move the incident on: a back-fed outage has its power back."""
+        await self.runtime.message("executor", "energy", "report", f"Executed: {self.describe(a)}; the simulation confirmed it.",
+                                   a.incident_id, {"action": a.id, "ack": a.result})
+        inc = self.incident(a.incident_id)
+        if not inc or inc.status in ("closed", "failed", "on_scene"):
+            return
+        if a.type == "backfeed_zone" and inc.type == "power_outage":
+            inc.status = "stabilised"
+        elif inc.status in ("awaiting_approval", "awaiting_specialists", "coordinating"):
+            inc.status = "responding"
+        else:
+            return
+        await self.on_incident_change(inc)
 
     async def _apply(self, a: Action, payload: dict[str, Any]) -> Optional[dict[str, Any]]:
         a.status = "executing"
@@ -185,6 +216,10 @@ class Executor:
         for a in (d, r):
             a.status, a.result = "executed", {**ack, "executed_at": now}
             await self._publish("action.executed", a)
+        # The prediction the Evaluator Agent will judge the arrival against: the route as executed.
+        d.result.update(eta_s=r.params["eta_s"], eta_raw_s=r.params.get("eta_raw_s", r.params["eta_s"]))
+        if self.evaluator:
+            self.evaluator.watch(d.incident_id, d.params["unit"], d.params["label"], r.params["eta_s"])
         await self.runtime.message("executor", "emergency", "report",
                                    f"{d.params['label'].capitalize()} {d.params['unit']} dispatched; the simulation confirmed the route.",
                                    d.incident_id, {"actions": [d.id, r.id], "ack": ack})
@@ -231,14 +266,17 @@ class Executor:
             return
         if event == "arrived":
             took = time.time() - d.result["executed_at"]
-            predicted = d.params.get("eta_s")
+            predicted = d.result.get("eta_s") or d.params.get("eta_s")
             await self.runtime.message("emergency", "coordinator", "report",
                                        f"{d.params['label'].capitalize()} {unit} is on scene after {took:.0f} s (predicted {predicted:.0f} s).",
                                        incident_id, {"unit": unit, "actual_s": round(took, 1), "predicted_s": predicted})
             self.emergency.memory.episode(f"arrival:{incident_id}:{unit}", {"incident": incident_id, "unit": unit,
                                                                            "predicted_s": predicted, "actual_s": round(took, 1)})
+            if self.evaluator:
+                await self.evaluator.arrival(str(incident_id), unit, d.params["label"], d.result.get("eta_s", predicted), took,
+                                             d.result.get("eta_raw_s"))
             inc = self.incident(incident_id)
-            if inc and inc.status in ("responding", "awaiting_approval", "awaiting_specialists"):
+            if inc and inc.status in ("responding", "awaiting_approval", "awaiting_specialists", "stabilised"):
                 inc.status = "on_scene"
                 await self.on_incident_change(inc)
         elif event == "off_route":

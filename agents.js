@@ -1,5 +1,6 @@
 'use strict';
-// V37/V38 AI agent bridge (Phases A and B). The browser simulation stays authoritative for vehicle movement and signal
+// V37/V38/V40 AI agent bridge (Phases A, B and C). Phase C adds the power state to telemetry, the Energy Agent's
+// actions, and the Evaluator's verdicts (Evaluations tab). The browser simulation stays authoritative for vehicle movement and signal
 // phases; this module mirrors that state to the Python backend, sends operator-triggered incidents, and shows
 // what the backend's agents actually report. It never invents agent activity: everything in the monitor comes
 // from backend events. Off in ?preview and when WebSocket is unavailable.
@@ -8,7 +9,8 @@ const agentHub={
  url:'',ws:null,status:'offline',everConnected:false,retryTimer:0,retries:0,telemetryTimer:0,ref:0,
  agents:new Map(),incidents:new Map(),messages:[],tools:new Map(),timeline:[],state:null,llm:null,
  scenario:'road_accident',target:null,picking:false,selectedIncident:'',tab:'agents',memAgent:'coordinator',
- markers:new Map(),panel:null,dirty:false,notice:'',actions:new Map(),approvalMode:'operator',approvalChime:0
+ markers:new Map(),panel:null,dirty:false,notice:'',actions:new Map(),approvalMode:'operator',approvalChime:0,
+ evaluations:new Map(),knowledge:null,etaCalibration:1
 };
 const AGENT_SCENARIOS={
  road_accident:{label:'Road accident',accepts:['road','junction'],hint:'Pick a road or choose a signal junction'},
@@ -55,7 +57,8 @@ function agentTelemetry(){
  }
  const closures=typeof marketWorks!=='undefined'&&marketWorks?.closed&&marketWorks.road?[marketWorks.road.index]:[];
  if(typeof responseClosureList==='function')for(const k of responseClosureList())if(!closures.includes(k))closures.push(k);
- return {sim_time:+(typeof signalClock!=='undefined'?signalClock:0).toFixed(2),vehicles,signals:junctions.map(j=>({id:j.id,phase:j.phase||'',mode:j.mode||'auto'})),closures};
+ const power=typeof responsePowerState==='function'?responsePowerState():undefined;
+ return {sim_time:+(typeof signalClock!=='undefined'?signalClock:0).toFixed(2),vehicles,signals:junctions.map(j=>({id:j.id,phase:j.phase||'',mode:j.mode||'auto'})),closures,power};
 }
 
 // ---------- Connection ----------
@@ -97,11 +100,12 @@ function agentHandle(m){
    agentHub.incidents=new Map((d.incidents||[]).map(i=>[i.id,i]));
    agentHub.messages=[];agentHub.tools=new Map();agentHub.timeline=[];
    agentHub.actions=new Map((d.actions||[]).map(a=>[a.id,a]));agentHub.approvalMode=d.approval_mode||'operator';
+   agentHub.evaluations=new Map((d.evaluations||[]).map(e=>[e.id,e]));agentHub.knowledge=d.knowledge||null;agentHub.etaCalibration=d.eta_calibration||1;
    for(const ev of d.recent||[])agentRecord(ev,false);
    incidentScenes.clear();
    for(const inc of agentHub.incidents.values()){agentSyncMarker(inc,false);if(inc.status!=='closed')agentAddScene(inc,false);}
    break;
-  case 'city.ack':case 'state.summary':agentHub.state=d;break;
+  case 'city.ack':case 'state.summary':agentHub.state=d;if(d.knowledge)agentHub.knowledge=d.knowledge;break;
   case 'telemetry.ack':if(agentHub.state)agentHub.state.version=d.version;return;
   case 'incident.result':agentHub.notice=d.status==='duplicate'?'Duplicate alert: already active as '+d.incident.id+'.':'Created '+d.incident.id+'.';break;
   case 'error':agentHub.notice='Backend: '+(d.message||'error');break;
@@ -118,9 +122,12 @@ function agentRecord(ev,live){
  if(ev.incident_id||d.incident_id)agentHub.timeline.push(ev);
  if(agentHub.timeline.length>600)agentHub.timeline.splice(0,agentHub.timeline.length-600);
  if(ev.type==='agent.status')agentHub.agents.set(d.name,d);
- else if(ev.type==='agent.message'){agentHub.messages.push(d);if(agentHub.messages.length>120)agentHub.messages.shift();}
+ else if(ev.type==='agent.message'){agentHub.messages.push(d);if(d.sender==='evaluator'&&d.recipient==='routing'&&d.data?.factor)agentHub.etaCalibration=d.data.factor;if(agentHub.messages.length>120)agentHub.messages.shift();}
  else if(ev.type==='tool.call'){agentHub.tools.set(d.id,d);if(agentHub.tools.size>80)agentHub.tools.delete(agentHub.tools.keys().next().value);}
  else if(ev.type==='approval.mode')agentHub.approvalMode=d.mode;
+ else if(ev.type==='evaluation.created'&&d.evaluation){
+  agentHub.evaluations.set(d.evaluation.id,d.evaluation);if(agentHub.evaluations.size>200)agentHub.evaluations.delete(agentHub.evaluations.keys().next().value);
+ }
  else if(ev.type.startsWith('action.')&&d.action){
   agentHub.actions.set(d.action.id,d.action);
   if(live&&ev.type==='action.proposed'&&agentHub.approvalMode==='operator'&&performance.now()-agentHub.approvalChime>2500){
@@ -267,6 +274,7 @@ function agentDraw(){
    (evs.map(e=>'<div class="ag-ev"><span class="ag-t">'+agentTime(e.ts)+'</span> <b>'+agentEsc(e.type)+'</b> '+agentEsc(agentEventText(e))+'</div>').join('')||'<div class="ag-empty">No events for this incident.</div>');
  }
  else if(agentHub.tab==='tools')body.innerHTML=[...agentHub.tools.values()].reverse().map(c=>'<div class="ag-msg"><div class="ag-row"><b>'+agentEsc(agentTitle(c.agent))+' · '+agentEsc(c.tool)+'</b><span class="ag-st '+(c.status==='ok'?'completed':c.status==='error'?'failed':'processing')+'">'+agentEsc(c.status)+'</span></div><div class="ag-sub">'+agentEsc(JSON.stringify(c.args)).slice(0,160)+'</div>'+(c.result!=null?'<div class="ag-code">'+agentEsc(JSON.stringify(c.result)).slice(0,420)+'</div>':'')+'</div>').join('')||'<div class="ag-empty">No tool calls yet.</div>';
+ else if(agentHub.tab==='evaluations')body.innerHTML=agentEvaluationsHtml();
  else if(agentHub.tab==='memory'){
   if(!$('agMemAgent')){
    body.innerHTML='<div class="ag-memctl"><select id="agMemAgent">'+[...agentHub.agents.values()].map(a=>'<option value="'+agentEsc(a.name)+'"'+(a.name===agentHub.memAgent?' selected':'')+'>'+agentEsc(a.title)+'</option>').join('')+'</select><select id="agMemInc"><option value="">No incident</option>'+[...agentHub.incidents.keys()].map(i=>'<option'+(i===agentHub.selectedIncident?' selected':'')+'>'+agentEsc(i)+'</option>').join('')+'</select><button id="agMemLoad">Load</button></div><div id="agMemOut" class="ag-empty">Choose an agent and press Load.</div>';
@@ -298,7 +306,7 @@ function agentMessagesHtml(){
 }
 function agentTitle(n){return agentHub.agents.get(n)?.title||({all:'All agents',operator:'Operator',executor:'Executor',policy_gate:'Policy gate','auto-approval':'Auto-approval'})[n]||n;}
 // ---------- Phase B: proposed actions, policy checks and operator approval ----------
-const AGENT_ACTION_ORDER={dispatch_unit:0,set_route:1,close_road:2,signal_priority:3};
+const AGENT_ACTION_ORDER={dispatch_unit:0,set_route:1,backup_power:2,isolate_power:3,close_road:4,backfeed_zone:5,signal_priority:6};
 const AGENT_ACTION_STATUS={awaiting_operator:'needs approval',policy_rejected:'blocked by rules',approved:'approved',rejected:'rejected',executing:'executing',executed:'done',failed:'failed',released:'released',proposed:'proposed'};
 function agentActionLabel(a){
  const p=a.params||{};
@@ -306,6 +314,9 @@ function agentActionLabel(a){
  if(a.type==='set_route')return 'Route for '+p.unit+' · '+Math.round(p.length_m||0)+' m, '+(p.steps||[]).length+' road segments'+(p.eta_s!=null?' · '+Math.round(p.eta_s)+' s':'');
  if(a.type==='signal_priority')return 'Green '+p.axis+' at '+p.junction+(p.unit?' for '+p.unit:'')+' · '+p.hold_s+' s';
  if(a.type==='close_road')return 'Close road '+p.road+' to new traffic';
+ if(a.type==='backup_power')return 'Start backup generator at '+(p.name||p.facility);
+ if(a.type==='backfeed_zone')return 'Back-feed zone '+p.zone+' from '+p.from_zone+' · tie '+(p.tie||'')+(p.tie_m?' ('+Math.round(p.tie_m)+' m)':'');
+ if(a.type==='isolate_power')return 'Isolate power to '+(p.name||p.target)+(p.hospital?' (hospital)':'');
  return a.type;
 }
 function agentActionsHtml(inc){
@@ -322,6 +333,21 @@ function agentActionsHtml(inc){
  }).join('');
  return '<div class="ag-acts"><div class="ag-acth"><span>Agent proposals</span>'+(waiting.length?'<span class="ag-wait">'+waiting.length+' waiting for you</span>':'')+'</div>'+rows+
   (waiting.length>1?'<div class="ag-actall"><button data-approveall="'+id+'">Approve all ('+waiting.length+')</button><button data-rejectall="'+id+'">Reject all</button></div>':'')+'</div>';
+}
+// ---------- Phase C: the Evaluator's verdicts ----------
+const AGENT_VERDICT_COL={good:'#22c55e',acceptable:'#eab308',poor:'#f97316',failed:'#ef4444',info:'#94a3b8'};
+const AGENT_METRIC_LABEL={proposed:'proposed',executed:'executed',policy_rejected:'blocked by rules',operator_rejected:'rejected by operator',failed:'failed',arrivals:'units on scene',
+ mean_proposal_to_execution_s:'mean time to execute (s)',power_restored_s:'power restored after (s)',duration_s:'duration (s)',predicted_s:'predicted (s)',actual_s:'actual (s)',error_pct:'error %',waited_s:'waited (s)'};
+function agentEvaluationsHtml(){
+ const list=[...agentHub.evaluations.values()].sort((a,b)=>b.ts-a.ts);
+ const head='<div class="ag-sub" style="margin:2px 0 8px">Evaluator compares what agents predicted with what the simulation reported. Routing ETA calibration: <b>x'+(+agentHub.etaCalibration||1).toFixed(2)+'</b>'+
+  (agentHub.knowledge?' · knowledge graph: '+agentEsc(agentHub.knowledge.triples??'?')+' facts':'')+'</div>';
+ if(!list.length)return head+'<div class="ag-empty">No evaluations yet. They appear when units arrive, actions fail or an incident is closed.</div>';
+ return head+list.map(e=>{
+  const m=e.metrics||{},rows=Object.keys(m).filter(k=>AGENT_METRIC_LABEL[k]&&m[k]!=null).map(k=>agentEsc(AGENT_METRIC_LABEL[k])+': <b>'+agentEsc(typeof m[k]==='number'?Math.round(m[k]*10)/10:m[k])+'</b>').join(' · ');
+  return '<div class="ag-msg"><div class="ag-row"><b>'+agentEsc(e.incident_id)+' · '+agentEsc(e.trigger)+' · '+agentEsc(e.subject)+'</b><span class="ag-st" style="background:'+(AGENT_VERDICT_COL[e.verdict]||'#94a3b8')+'33;color:'+(AGENT_VERDICT_COL[e.verdict]||'#94a3b8')+'">'+agentEsc(e.verdict)+(e.verified?' ✓':'')+'</span></div>'+
+   (rows?'<div class="ag-sub">'+rows+'</div>':'')+((e.notes||[]).length?'<div class="ag-sum">'+agentEsc(e.notes.join(' '))+'</div>':'')+'</div>';
+ }).join('');
 }
 function agentDecide(incident,ids,decision){
  if(!agentSend('action.decide',{incident_id:incident,action_ids:ids,decision})){agentHub.notice='Not connected to the agent backend.';return;}
@@ -398,12 +424,12 @@ function agentBuildPanel(){
  '@media(max-width:900px){#agentPanel{top:auto;bottom:70px;right:8px;width:calc(100vw - 16px);max-height:55vh}}';
  document.head.appendChild(css);
  const p=document.createElement('section');p.id='agentPanel';p.hidden=true;p.setAttribute('aria-label','AI Agent Monitor');
- p.innerHTML='<div class="ag-head"><div class="ag-top"><h3>AI Agent Monitor · Phase B</h3><span><button id="agMode" class="ag-snd ag-mode" title="Who approves agent actions"></button> <button id="agSound" class="ag-snd" title="Alert sound"></button> <span id="agConn" class="ag-pill">Backend offline</span></span></div><div id="agMeta"></div></div>'+
+ p.innerHTML='<div class="ag-head"><div class="ag-top"><h3>AI Agent Monitor · Phase C</h3><span><button id="agMode" class="ag-snd ag-mode" title="Who approves agent actions"></button> <button id="agSound" class="ag-snd" title="Alert sound"></button> <span id="agConn" class="ag-pill">Backend offline</span></span></div><div id="agMeta"></div></div>'+
   '<div class="ag-sec"><h3>Emergency scenario (simulated)</h3><div class="ag-scen" style="margin-top:7px">'+Object.entries(AGENT_SCENARIOS).map(([k,v])=>'<button data-sc="'+k+'">'+v.label+'</button>').join('')+'</div>'+
   '<div class="ag-tgt"><span id="agTarget" class="none">No target selected</span><button id="agPick">Pick on map</button></div><div id="agHint"></div><select id="agChoose"></select>'+
   '<div class="ag-go"><select id="agSeverity" title="Severity"><option value="1">Severity 1</option><option value="2">Severity 2</option><option value="3" selected>Severity 3</option><option value="4">Severity 4</option><option value="5">Severity 5</option></select><button id="agGo" disabled>Trigger incident</button></div>'+
   '<div id="agNotice"></div><div id="agIncidents"></div></div>'+
-  '<div class="ag-tabs">'+['agents','messages','timeline','tools','memory'].map(t=>'<button data-tab="'+t+'">'+t[0].toUpperCase()+t.slice(1)+'</button>').join('')+'</div><div id="agBody"></div>';
+  '<div class="ag-tabs">'+['agents','messages','timeline','tools','evaluations','memory'].map(t=>'<button data-tab="'+t+'">'+t[0].toUpperCase()+t.slice(1)+'</button>').join('')+'</div><div id="agBody"></div>';
  document.body.appendChild(p);agentHub.panel=p;
  p.addEventListener('pointerdown',agentUnlockAudio);
  p.addEventListener('click',e=>{
@@ -470,6 +496,7 @@ function agentSceneParts(inc){
  });
 }
 function agentAddScene(inc,live){
+ agentPowerFaults(inc);
  if(incidentScenes.has(inc.id))return;
  const now=performance.now()/1000,parts=agentSceneParts(inc);
  const scene={id:inc.id,type:inc.type,sev:inc.severity||3,t0:live?now:now-60,parts,ignore:new Set()};
@@ -480,6 +507,12 @@ function agentAddScene(inc,live){
  incidentScenes.set(inc.id,scene);
 }
 function agentRemoveScene(id){incidentScenes.delete(id);}
+// Phase C: an outage incident (alone or inside a compound emergency) takes its zone's supply down in this simulation.
+function agentPowerFaults(inc){
+ if(typeof responsePowerFault!=='function')return;
+ const parts=inc.components&&inc.components.length?inc.components:[{type:inc.type,location:inc.location}];
+ for(const p of parts)if(p.type==='power_outage'){const l=p.location||{};responsePowerFault(inc.id,l.zone||(l.kind==='power_zone'?l.id:null));}
+}
 // Called by trafficStep for every vehicle: distance it may still travel before the crash ahead of it.
 function incidentGap(v){
  let gap=v.mission&&typeof missionGap==='function'?missionGap(v):Infinity;

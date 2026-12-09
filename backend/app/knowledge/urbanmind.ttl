@@ -1,0 +1,122 @@
+@prefix um:   <https://urbanmind-x.local/ontology#> .
+@prefix owl:  <http://www.w3.org/2002/07/owl#> .
+@prefix rdf:  <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd:  <http://www.w3.org/2001/XMLSchema#> .
+
+# UrbanMind-X city ontology (Phase C).
+# The classes and safety rules below are fixed. The Knowledge Agent adds the instances (facilities, power zones,
+# tie lines, signal junctions, incidents) from the live city state the browser simulation sends.
+
+um:Ontology a owl:Ontology ;
+    rdfs:label "UrbanMind-X smart-city ontology" ;
+    rdfs:comment "Facilities, power supply, traffic control, incidents, response actions and safety rules." .
+
+# ---------- Places ----------
+um:Facility a owl:Class ; rdfs:label "Facility" .
+um:CriticalFacility a owl:Class ; rdfs:subClassOf um:Facility ;
+    rdfs:comment "A facility whose loss of power endangers life; it must be protected first." .
+um:EmergencyBase a owl:Class ; rdfs:subClassOf um:Facility ; rdfs:comment "A base that emergency units start from." .
+um:Hospital a owl:Class ; rdfs:subClassOf um:CriticalFacility, um:EmergencyBase .
+um:FireStation a owl:Class ; rdfs:subClassOf um:CriticalFacility, um:EmergencyBase .
+um:PoliceStation a owl:Class ; rdfs:subClassOf um:EmergencyBase .
+um:Substation a owl:Class ; rdfs:subClassOf um:Facility ; rdfs:comment "Supplies one power zone." .
+um:School a owl:Class ; rdfs:subClassOf um:Facility .
+um:TransportHub a owl:Class ; rdfs:subClassOf um:Facility .
+um:Building a owl:Class ; rdfs:label "Building" .
+
+um:PowerZone a owl:Class ; rdfs:comment "The area supplied by one substation." .
+um:TieLine a owl:Class ; rdfs:comment "A normally-open link between two neighbouring zones; closing it lets one substation back-feed the other zone." .
+um:SignalJunction a owl:Class .
+
+# ---------- Incidents ----------
+um:Incident a owl:Class .
+um:RoadAccident a owl:Class ; rdfs:subClassOf um:Incident .
+um:BuildingFire a owl:Class ; rdfs:subClassOf um:Incident .
+um:PowerOutage a owl:Class ; rdfs:subClassOf um:Incident .
+um:TrafficCongestion a owl:Class ; rdfs:subClassOf um:Incident .
+um:CompoundEmergency a owl:Class ; rdfs:subClassOf um:Incident .
+
+# ---------- Response actions ----------
+um:ResponseAction a owl:Class .
+um:DispatchUnit a owl:Class ; rdfs:subClassOf um:ResponseAction .
+um:SignalPriority a owl:Class ; rdfs:subClassOf um:ResponseAction .
+um:CloseRoad a owl:Class ; rdfs:subClassOf um:ResponseAction .
+um:BackupPower a owl:Class ; rdfs:subClassOf um:ResponseAction ; rdfs:comment "Start a facility's backup generator." .
+um:BackfeedZone a owl:Class ; rdfs:subClassOf um:ResponseAction ; rdfs:comment "Supply a dark zone from a neighbouring substation through a tie line." .
+um:IsolatePower a owl:Class ; rdfs:subClassOf um:ResponseAction ; rdfs:comment "Cut the supply to one building." .
+
+# ---------- Properties ----------
+um:name a owl:DatatypeProperty .
+um:x a owl:DatatypeProperty ; rdfs:range xsd:decimal .
+um:z a owl:DatatypeProperty ; rdfs:range xsd:decimal .
+um:inZone a owl:ObjectProperty ; rdfs:range um:PowerZone .
+um:servedBy a owl:ObjectProperty ; rdfs:domain um:PowerZone ; rdfs:range um:Substation .
+um:buildingCount a owl:DatatypeProperty ; rdfs:domain um:PowerZone ; rdfs:range xsd:integer .
+um:connects a owl:ObjectProperty ; rdfs:domain um:TieLine ; rdfs:range um:PowerZone .
+um:lengthM a owl:DatatypeProperty ; rdfs:range xsd:decimal .
+um:adjacentZone a owl:ObjectProperty, owl:SymmetricProperty ; rdfs:domain um:PowerZone ; rdfs:range um:PowerZone .
+um:affectsZone a owl:ObjectProperty ; rdfs:domain um:Incident ; rdfs:range um:PowerZone .
+um:atFacility a owl:ObjectProperty ; rdfs:domain um:Incident ; rdfs:range um:Facility .
+um:hasComponent a owl:ObjectProperty ; rdfs:domain um:CompoundEmergency ; rdfs:range um:Incident .
+um:severity a owl:DatatypeProperty ; rdfs:range xsd:integer .
+
+um:SafetyRule a owl:Class .
+um:appliesTo a owl:ObjectProperty ; rdfs:domain um:SafetyRule .
+um:requiresAction a owl:ObjectProperty ; rdfs:domain um:SafetyRule ; rdfs:range um:ResponseAction .
+um:forbidsAction a owl:ObjectProperty ; rdfs:domain um:SafetyRule ; rdfs:range um:ResponseAction .
+um:protects a owl:ObjectProperty ; rdfs:domain um:SafetyRule .
+um:mustPrecede a owl:ObjectProperty ; rdfs:domain um:SafetyRule ; rdfs:comment "This action must be done before that one." .
+um:serviceType a owl:DatatypeProperty .
+
+# ---------- Safety rules (used by the Energy, Emergency and Traffic agents and by the policy gate) ----------
+um:R1_IsolateBeforeWater a um:SafetyRule ;
+    rdfs:label "Isolate before water" ;
+    um:appliesTo um:BuildingFire ; um:requiresAction um:IsolatePower ;
+    rdfs:comment "Cut the electricity supply to a burning building before firefighters apply water." .
+
+um:R2_HospitalBackupInOutage a um:SafetyRule ;
+    rdfs:label "Hospitals on backup during an outage" ;
+    um:appliesTo um:PowerOutage ; um:protects um:Hospital ; um:requiresAction um:BackupPower ;
+    rdfs:comment "Every hospital in a dark zone runs on its backup generator." .
+
+um:R3_HospitalBackupBeforeIsolation a um:SafetyRule ;
+    rdfs:label "Backup before isolating a hospital" ;
+    um:appliesTo um:BuildingFire ; um:protects um:Hospital ; um:requiresAction um:BackupPower ;
+    um:mustPrecede um:IsolatePower ;
+    rdfs:comment "A hospital's supply is never cut until its backup generator is running." .
+
+um:R4_RestoreByBackfeed a um:SafetyRule ;
+    rdfs:label "Restore through a tie line" ;
+    um:appliesTo um:PowerOutage ; um:requiresAction um:BackfeedZone ;
+    rdfs:comment "Restore a dark zone from a healthy neighbouring substation through a tie line. A substation back-feeds at most one other zone, and never a zone while it is itself back-fed." .
+
+um:R5_DarkSignalsAllWayStop a um:SafetyRule ;
+    rdfs:label "Dark signals are all-way stops" ;
+    um:appliesTo um:PowerOutage ;
+    rdfs:comment "Signal junctions without power operate as all-way stops; no signal priority can be given there." .
+
+um:R6_NoBridgeClosure a um:SafetyRule ;
+    rdfs:label "Bridges stay open" ;
+    um:appliesTo um:RoadAccident ; um:forbidsAction um:CloseRoad ;
+    rdfs:comment "Agents never close a bridge." .
+
+um:R7_MedicalResponse a um:SafetyRule ;
+    rdfs:label "Medical response to accidents" ;
+    um:appliesTo um:RoadAccident ; um:requiresAction um:DispatchUnit ; um:serviceType "hospital" ;
+    rdfs:comment "Every road accident gets an ambulance." .
+
+um:R8_FireResponse a um:SafetyRule ;
+    rdfs:label "Fire service to fires" ;
+    um:appliesTo um:BuildingFire ; um:requiresAction um:DispatchUnit ; um:serviceType "fire" ;
+    rdfs:comment "Every building fire gets a fire engine." .
+
+um:R9_NoSubstationIsolation a um:SafetyRule ;
+    rdfs:label "Substations are not isolated by agents" ;
+    um:appliesTo um:BuildingFire ; um:forbidsAction um:IsolatePower ; um:protects um:Substation ;
+    rdfs:comment "Isolating a substation would black out its whole zone; that decision stays with the grid operator." .
+
+um:R10_CompoundCoversComponents a um:SafetyRule ;
+    rdfs:label "Compound emergencies" ;
+    um:appliesTo um:CompoundEmergency ;
+    rdfs:comment "Every rule for each component of a compound emergency applies." .

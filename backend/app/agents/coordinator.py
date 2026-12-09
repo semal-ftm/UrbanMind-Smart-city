@@ -2,10 +2,12 @@
 
     vision_report -> assess -> (conditional fan-out to the required specialists only) -> collect -> summarize
 
-  Phase B specialists (Emergency, Routing, Traffic) run in the `respond` node in dependency order: the
-  Emergency Agent picks units using Routing Agent travel times, the Routing Agent proposes their routes, and
-  the Traffic Agent proposes signal priority along those routes and closures. They only *propose*: the
-  proposals go to the policy gate and the operator; nothing here touches the simulation.
+  Specialists run in the `respond` node in dependency order: the Knowledge Agent grounds the incident in the
+  city knowledge graph (facts and safety rules), the Emergency Agent picks units using Routing Agent travel
+  times, the Routing Agent proposes their routes, the Traffic Agent proposes signal priority and closures, and
+  the Energy Agent proposes backup power, back-feeding and isolation using the Knowledge Agent's facts. They
+  only *propose*: the proposals go to the policy gate and the operator; nothing here touches the simulation.
+  The Evaluator Agent is not part of planning: it reviews outcomes after execution, failure, timeout or close.
 
 - The graph state is the shared incident state. It is checkpointed per incident (thread_id = incident id),
   and each agent's slice of it (`working[agent]`) is that agent's working memory.
@@ -31,7 +33,7 @@ from ..state import CityState
 from .registry import SPECS
 
 SPECIALISTS = ("traffic", "routing", "emergency", "energy", "knowledge", "evaluator")
-RESPONSE_TEAM = ("emergency", "routing", "traffic")   # run in this order inside `respond`
+RESPONSE_TEAM = ("knowledge", "emergency", "routing", "traffic", "energy")   # run in this order inside `respond`
 
 BASE_RULES: dict[str, list[str]] = {
     "road_accident": ["traffic", "routing", "emergency", "knowledge"],
@@ -140,10 +142,11 @@ class CoordinatorAgent:
             for agent, why in self._activation(comp["type"], ctx, inc.get("severity", 3), s["detection"], rules):
                 reasons.setdefault(agent, []).append(why)
         required = [a for a in SPECIALISTS if a in reasons]
-        skipped = [a for a in SPECIALISTS if a not in reasons]
+        skipped = [a for a in SPECIALISTS if a not in reasons and a != "evaluator"]
         await self.runtime.message("coordinator", "all", "inform",
                                    f"Activating {', '.join(SPECS[a].title for a in required) or 'no specialists'}; "
-                                   f"not needed: {', '.join(SPECS[a].title for a in skipped) or 'none'}.",
+                                   f"not needed: {', '.join(SPECS[a].title for a in skipped) or 'none'}. "
+                                   "The Evaluator Agent reviews the outcome after execution.",
                                    inc["id"], {"required": required, "reasons": reasons})
         return {"context": {"components": context}, "required": required, "reasons": reasons,
                 "working": {"coordinator": {"required": required, "reasons": reasons, "context": context}}}
@@ -165,13 +168,18 @@ class CoordinatorAgent:
         delegations: list[dict[str, Any]] = []
         dispatches: list[dict[str, Any]] = []
         routes: list[dict[str, Any]] = []
+        facts: Optional[dict[str, Any]] = None
         for agent in RESPONSE_TEAM:
             if agent not in required or not self._live(agent):
                 continue
             task = "; ".join(reasons.get(agent, []))
             await self.runtime.message("coordinator", agent, "delegate", self._brief(agent, inc, dispatches), inc["id"], {"task": task})
             try:
-                if agent == "emergency":
+                if agent == "knowledge":
+                    facts, new = await self.team["knowledge"].ground(inc), []
+                elif agent == "energy":
+                    new = await self.team["energy"].propose(inc, facts)
+                elif agent == "emergency":
                     out = await self.team["emergency"].plan(inc)
                     dispatches, new = out["dispatches"], out["proposals"]
                 elif agent == "routing":
@@ -186,11 +194,18 @@ class CoordinatorAgent:
             proposals.extend(new)
             delegations.append({"agent": agent, "task": task, "status": "done", "proposals": len(new)})
         working = {a: {"proposals": [p for p in proposals if p["agent"] == a]} for a in RESPONSE_TEAM if a in required}
-        return {"proposals": proposals, "delegations": delegations, "working": working}
+        if facts is not None:
+            working["knowledge"] = {"facts": facts}
+        return {"proposals": proposals, "delegations": delegations, "working": working,
+                "context": {**(s.get("context") or {}), "safety_rules": [r["label"] for r in (facts or {}).get("rules", [])]}}
 
     @staticmethod
     def _brief(agent: str, inc: dict[str, Any], dispatches: list[dict[str, Any]]) -> str:
         where = inc["location"]["name"]
+        if agent == "knowledge":
+            return f"Ground {inc['id']} in the knowledge graph: affected zones, critical facilities and the safety rules that apply."
+        if agent == "energy":
+            return f"Protect critical loads and restore or isolate power for {inc['type'].replace('_', ' ')} at {where}."
         if agent == "emergency":
             return f"Find and propose the fastest suitable unit(s) for {inc['type'].replace('_', ' ')} at {where}."
         if agent == "routing":
@@ -229,6 +244,7 @@ class CoordinatorAgent:
             "observation": "simulated",
             "telemetry_supports_congestion": det.get("telemetry_supports"),
             "required_specialists": [SPECS[a].title for a in s.get("required", [])],
+            "safety_rules": (s.get("context") or {}).get("safety_rules", []),
             "deferred_specialists": [f"{SPECS[a].title} (Phase {SPECS[a].phase})" for a in deferred],
             "proposals": s.get("plan", {}).get("proposal_count", 0),
             "proposed": [f"{p['type'].replace('_', ' ')} ({p['agent']})" for p in s.get("plan", {}).get("selected", [])],
@@ -283,6 +299,8 @@ class CoordinatorAgent:
         inc = f["incident"]
         text = (f"{inc['id']}: simulated {inc['type'].replace('_', ' ')} at {inc['location']} (severity {inc['severity']}). "
                 f"Specialists required: {', '.join(f['required_specialists']) or 'none'}.")
+        if f.get("safety_rules"):
+            text += f" Safety rules: {', '.join(f['safety_rules'])}."
         if f["proposed"]:
             text += f" {len(f['proposed'])} action(s) proposed for the policy gate and operator approval."
         if f["deferred_specialists"]:

@@ -27,6 +27,7 @@ class IncidentService:
         self._obs_serial = 0
         self._tasks: set[asyncio.Task] = set()
         self.executor = None  # set by the app (Phase B): receives proposals, releases actions on close
+        self.evaluator = None  # set by the app (Phase C): evaluates the response when the incident closes
 
     async def publish(self, incident: Incident) -> None:
         incident.updated_at = time.time()
@@ -103,7 +104,7 @@ class IncidentService:
             deferred = any(d["status"] == "deferred" for d in result.get("delegations", []))
             selected = result.get("plan", {}).get("selected", [])
             actions = await self.executor.submit(incident, selected) if self.executor and selected else []
-            if incident.status in ("responding", "on_scene"):
+            if incident.status in ("responding", "on_scene", "stabilised"):
                 pass  # auto-approval already executed something
             elif any(a.status == "awaiting_operator" for a in actions):
                 incident.status = "awaiting_approval"
@@ -125,6 +126,11 @@ class IncidentService:
         incident.status, incident.updated_at = "closed", time.time()
         if self.executor:
             await self.executor.release(incident_id)
+        if self.evaluator:
+            try:
+                await self.evaluator.close(incident, self.executor.for_incident(incident_id) if self.executor else [])
+            except Exception:  # an evaluation problem must never block closing the incident
+                log.exception("evaluation of %s failed", incident_id)
         self.db.save_incident(incident.id, incident.model_dump(), incident.status)
         await self.bus.publish("incident.updated", {"incident": incident.model_dump()}, incident.id)
         # Agents requested for this incident go back to their resting state.

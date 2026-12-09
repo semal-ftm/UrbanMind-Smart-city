@@ -6,8 +6,15 @@
 //   signal_priority:         the junction turns green for the unit's direction as it approaches, then resumes
 //   close_road:              new traffic is kept off the road (barriers at both ends)
 //   release:                 everything belonging to the incident is undone
-// The browser reports back what really happened: arrival on scene, or a unit that left its route.
-const response={missions:new Map(),closures:new Map(),holds:[],offRoute:new Map(),last:0};
+// V40 Phase C, power (Energy Agent):
+//   a power_outage incident really darkens its zone: lights go out and its signals go dark (all-way stops)
+//   backup_power:            a hospital's backup generator starts
+//   backfeed_zone:           the dark zone is supplied from a neighbouring substation through a tie line
+//   isolate_power:           the supply to a burning building is cut before firefighting
+// The browser reports back what really happened: arrival on scene, or a unit that left its route; and the live
+// power state of every zone in its telemetry.
+const response={missions:new Map(),closures:new Map(),holds:[],offRoute:new Map(),last:0,
+ power:{faults:new Map(),feeds:new Map(),backup:new Map(),isolated:new Map()}};
 const RESPONSE_COL={hospital:'#ff3b3b',police:'#3b82f6',fire:'#ff8a1f'};
 
 function responseVehicle(id){const fleet=typeof trafficFleet==='function'?trafficFleet():cars;return fleet.find(v=>v.id===id)||null;}
@@ -19,6 +26,9 @@ function responseExecute(a){
   if(a.type==='signal_priority')return responseHold(a);
   if(a.type==='close_road')return responseClose(a);
   if(a.type==='release')return responseRelease(a.incident);
+  if(a.type==='backup_power')return responseBackup(a);
+  if(a.type==='backfeed_zone')return responseBackfeed(a);
+  if(a.type==='isolate_power')return responseIsolate(a);
   return {ok:false,detail:'unknown action type '+a.type};
  }catch(err){return {ok:false,detail:err.message};}
 }
@@ -114,18 +124,21 @@ function responseClose(a){
  return {ok:true,detail:'road '+r.index+' closed to new traffic'};
 }
 function responseRelease(incident){
+ const power=responsePowerRelease(incident);
  let units=0;
  for(const [id,m] of response.missions)if(m.incident===incident){const v=responseVehicle(id);if(v&&v.mission===m){v.mission=null;v.turn=null;}response.missions.delete(id);units++;}
  for(const h of response.holds)if(h.incident===incident)responseRestore(h);
  let closed=0;for(const [k,c] of response.closures)if(c.incident===incident){response.closures.delete(k);closed++;}
- return {ok:true,detail:'released '+units+' unit(s), '+closed+' closure(s)'};
+ return {ok:true,detail:'released '+units+' unit(s), '+closed+' closure(s)'+(power?', '+power:'')};
 }
 function responseClosureList(){return [...response.closures.keys()];}
 
 // ---------- every frame: progress, arrival, and what is drawn ----------
 function responseDraw(out){
- if(!response.missions.size&&!response.closures.size&&!response.holds.length)return;
+ const P=response.power;
+ if(!response.missions.size&&!response.closures.size&&!response.holds.length&&!P.faults.size&&!P.backup.size&&!P.isolated.size)return;
  const now=performance.now()/1000,T=now;
+ responsePowerDraw(out,T);
  responseStepHolds(now);
  for(const m of response.missions.values()){
   const v=responseVehicle(m.unit);if(!v)continue;
@@ -172,6 +185,100 @@ function responseBarriers(out,r,T){
    out.push({k:'b',x,y:.95,z,w:1.3,h:.32,d:.18,col:i%2?'#f5f5f4':'#dc2626',rot:Math.atan2(ux,uz)+Math.PI/2});
    if(i===0||i===n-1){out.push({k:'b',x,y:.5,z,w:.14,h:.9,d:.14,col:'#3f3f46',rot:0});
     if(Math.sin(T*7+i)>0)out.push({k:'b',x,y:1.25,z,w:.26,h:.22,d:.26,col:'#ffb020',rot:0,emits:true});}
+  }
+ }
+}
+
+// ---------- V40 Phase C: power ----------
+function responseSubstation(zone){return facilities.find(f=>f.type==='power'&&f.zone===zone)||null;}
+// The dark area: a circle around the zone's substation, half-way to the nearest other substation.
+function responseZoneRadius(sub){
+ let d=Infinity;for(const f of facilities)if(f.type==='power'&&f!==sub)d=Math.min(d,Math.hypot(f.x-sub.x,f.z-sub.z));
+ return Math.max(160,Math.min(900,Number.isFinite(d)?d*.5:500));
+}
+function responseZoneDark(zone){const P=response.power;return P.faults.has(zone)&&!P.feeds.has(zone);}
+// Lights and signals follow the zone's supply: the climate system's outage areas darken buildings and street
+// lights and turn signal heads dark, and the zone record says whether it is powered.
+function responsePowerApply(zone){
+ const f=response.power.faults.get(zone),dark=responseZoneDark(zone),id='grid-'+zone;
+ const rec=powerZones.find(p=>p.id===zone);if(rec)rec.powered=!dark;
+ if(typeof setEffects!=='function'||typeof climateState==='undefined')return;
+ const rest=climateState.events.filter(e=>e.id!==id);
+ try{setEffects(dark&&f?[...rest,{id,type:'outage',x:f.sub.x,z:f.sub.z,radius:f.r,intensity:1}]:rest);}catch(err){console.warn('Outage area:',err.message);}
+ if(typeof signalRevision!=='undefined')signalRevision++;
+}
+// The simulated fault itself, shown as soon as the backend reports the outage incident.
+function responsePowerFault(incident,zone){
+ const P=response.power;if(!zone||P.faults.has(zone))return;
+ const sub=responseSubstation(zone);if(!sub)return;
+ P.faults.set(zone,{incident,sub,r:responseZoneRadius(sub),t0:performance.now()/1000});responsePowerApply(zone);
+}
+function responseBackup(a){
+ const f=facilities.find(f=>f.id===a.facility);if(!f)return {ok:false,detail:'facility '+a.facility+' is not in the simulation'};
+ if(f.type!=='hospital')return {ok:false,detail:f.name+' has no backup generator'};
+ response.power.backup.set(f.id,{incident:a.incident,f,t0:performance.now()/1000});
+ return {ok:true,detail:'backup generator running at '+f.name};
+}
+function responseBackfeed(a){
+ const P=response.power,zone=a.zone,from=a.from_zone;
+ if(!P.faults.has(zone))return {ok:false,detail:'zone '+zone+' has power; nothing to restore'};
+ if(P.feeds.has(zone))return {ok:false,detail:'zone '+zone+' is already back-fed from '+P.feeds.get(zone).from};
+ if(responseZoneDark(from))return {ok:false,detail:'zone '+from+' is without power itself'};
+ if(P.feeds.has(from))return {ok:false,detail:'zone '+from+' is itself back-fed'};
+ for(const [z,f] of P.feeds)if(f.from===from)return {ok:false,detail:'substation of '+from+' already back-feeds '+z};
+ const a1=responseSubstation(from),b1=responseSubstation(zone);if(!a1||!b1)return {ok:false,detail:'substation not found'};
+ P.feeds.set(zone,{from,incident:a.incident,a:a1,b:b1,t0:performance.now()/1000});responsePowerApply(zone);
+ return {ok:true,detail:'zone '+zone+' back-fed from '+from+' through tie line '+(a.tie||'')};
+}
+function responseIsolate(a){
+ const f=facilities.find(f=>f.id===a.target),b=!f&&/^B-\d+$/.test(a.target||'')?footprints[+a.target.slice(2)]:null;
+ if(!f&&!b)return {ok:false,detail:'building '+a.target+' is not in the simulation'};
+ if(f&&f.type==='power')return {ok:false,detail:'substations are not isolated'};
+ const x=f?f.x:b.x,z=f?f.z:b.z,w=b?b.w:(a.w||30),d=b?b.d:(a.d||30);
+ response.power.isolated.set(a.target,{incident:a.incident,x,z,w:Math.min(w,60),d:Math.min(d,60),rot:b?.rot||0,name:a.name});
+ return {ok:true,detail:'supply to '+(a.name||a.target)+' isolated'};
+}
+// Everything an incident changed in the grid is undone when it closes; its fault is repaired.
+function responsePowerRelease(incident){
+ const P=response.power,zones=new Set();let n=0;
+ for(const [z,f] of P.feeds)if(f.incident===incident){P.feeds.delete(z);zones.add(z);n++;}
+ for(const [z,f] of P.faults)if(f.incident===incident){P.faults.delete(z);P.feeds.delete(z);zones.add(z);}
+ for(const [k,v] of P.backup)if(v.incident===incident){P.backup.delete(k);n++;}
+ for(const [k,v] of P.isolated)if(v.incident===incident){P.isolated.delete(k);n++;}
+ for(const z of zones)responsePowerApply(z);
+ return zones.size||n?'power restored'+(zones.size?' in '+[...zones].join(', '):''):'';
+}
+function responsePowerState(){
+ const P=response.power;
+ return {zones:powerZones.map(p=>({zone:p.id,powered:!responseZoneDark(p.id),faulted:P.faults.has(p.id),fed_from:P.feeds.get(p.id)?.from||null})),
+  backup:[...P.backup.keys()],isolated:[...P.isolated.keys()]};
+}
+function responsePowerDraw(out,T){
+ const P=response.power;
+ // Faulted substation: a pulsing red ring. Back-fed: the ring turns amber.
+ for(const [z,f] of P.faults){
+  const fed=P.feeds.has(z),pulse=.5+.5*Math.sin(T*(fed?2:5));
+  for(let i=0;i<14;i++){const a=i/14*Math.PI*2;out.push({k:'b',x:f.sub.x+Math.sin(a)*15,y:.3,z:f.sub.z+Math.cos(a)*15,w:1.4,h:.08,d:5,col:fed?(pulse>.5?'#fbbf24':'#d97706'):(pulse>.5?'#ff3b30':'#991b1b'),rot:a,emits:true});}
+ }
+ // Tie line in use: a glowing cyan line between the two substations, with pulses flowing towards the dark zone.
+ for(const f of P.feeds.values()){
+  const dx=f.b.x-f.a.x,dz=f.b.z-f.a.z,L=Math.hypot(dx,dz),n=Math.max(1,Math.min(180,Math.floor(L/9))),rot=Math.atan2(dx,dz),flow=(T*.6)%1;
+  for(let i=0;i<n;i++){const u=(i+.5)/n,lit=Math.abs(((u-flow)%1+1)%1)<.06;
+   out.push({k:'b',x:f.a.x+dx*u,y:7+Math.sin(u*Math.PI)*10,z:f.a.z+dz*u,w:.35,h:.35,d:L/n*.62,col:lit?'#e0ffff':'#22d3ee',rot,emits:true});}
+ }
+ // Backup generator beside the hospital: a green unit with a blinking lamp.
+ for(const g of P.backup.values()){
+  const x=g.f.x+14,z=g.f.z+14;out.push({k:'b',x,y:1.1,z,w:3.6,h:2.2,d:2.2,col:'#3f6212',rot:0});
+  out.push({k:'b',x,y:2.35,z,w:.5,h:.3,d:.5,col:Math.sin(T*4)>0?'#86efac':'#166534',rot:0,emits:true});
+  out.push({k:'b',x:x+1.3,y:2.9,z,w:.25,h:1.4,d:.25,col:'#52525b',rot:0});
+ }
+ // Isolated building: a blinking yellow-black hazard ring around its footprint.
+ for(const b of P.isolated.values()){
+  const c=Math.cos(b.rot),s=Math.sin(b.rot),hw=b.w/2+3,hd=b.d/2+3,blink=Math.sin(T*3)>0;
+  for(const [u0,v0,u1,v1] of [[-hw,-hd,hw,-hd],[hw,-hd,hw,hd],[hw,hd,-hw,hd],[-hw,hd,-hw,-hd]]){
+   const len=Math.hypot(u1-u0,v1-v0),n=Math.max(2,Math.floor(len/3));
+   for(let i=0;i<n;i++){const t=(i+.5)/n,u=u0+(u1-u0)*t,v=v0+(v1-v0)*t,on=(i%2===0)===blink;
+    out.push({k:'b',x:b.x+u*c+v*s,y:.35,z:b.z-u*s+v*c,w:1.4,h:.12,d:1.4,col:on?'#facc15':'#1c1917',rot:b.rot,emits:on});}
   }
  }
 }

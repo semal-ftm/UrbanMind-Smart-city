@@ -95,11 +95,26 @@ class SignalState(BaseModel):
     mode: str = "auto"
 
 
+class ZonePower(BaseModel):
+    """Live state of one power zone in the browser simulation."""
+    zone: str
+    powered: bool = True
+    faulted: bool = False             # its own substation has a (simulated) fault
+    fed_from: Optional[str] = None    # zone whose substation back-feeds it through a tie line
+
+
+class PowerTelemetry(BaseModel):
+    zones: list[ZonePower] = Field(default_factory=list)
+    backup: list[str] = Field(default_factory=list)     # facilities running on their backup generator
+    isolated: list[str] = Field(default_factory=list)   # buildings / facilities whose supply is isolated
+
+
 class Telemetry(BaseModel):
     sim_time: float = 0
     vehicles: list[Vehicle] = Field(default_factory=list)
     signals: list[SignalState] = Field(default_factory=list)
     closures: list[int] = Field(default_factory=list)
+    power: PowerTelemetry = Field(default_factory=PowerTelemetry)
 
 
 # ---------- Incidents ----------
@@ -148,7 +163,7 @@ class Incident(BaseModel):
     id: str
     type: IncidentType
     status: Literal["detected", "coordinating", "awaiting_specialists", "awaiting_approval", "responding", "on_scene",
-                    "closed", "failed"] = "detected"
+                    "stabilised", "closed", "failed"] = "detected"
     location: Location
     components: list[dict[str, Any]] = Field(default_factory=list)
     severity: int = 3
@@ -200,7 +215,8 @@ class ToolCall(BaseModel):
 
 
 # ---------- Phase B: actions proposed by agents ----------
-ActionType = Literal["dispatch_unit", "set_route", "signal_priority", "close_road"]
+ActionType = Literal["dispatch_unit", "set_route", "signal_priority", "close_road",
+                     "backup_power", "backfeed_zone", "isolate_power"]   # the last three: Phase C, Energy Agent
 ActionStatus = Literal["proposed", "policy_rejected", "awaiting_operator", "approved", "rejected", "executing", "executed",
                        "failed", "released"]
 
@@ -224,3 +240,20 @@ class Action(BaseModel):
     state_version: int = 0
     created_at: float = Field(default_factory=now)
     updated_at: float = Field(default_factory=now)
+
+
+# ---------- Phase C: evaluations by the Evaluator Agent ----------
+class Evaluation(BaseModel):
+    """What the Evaluator Agent concluded after an arrival, a failure, a timeout or the end of an incident: the
+    prediction, what was really observed in the simulation, and a verdict. Only observed outcomes are verified."""
+    id: str
+    incident_id: str
+    trigger: Literal["arrival", "timeout", "failure", "close"]
+    subject: str
+    predicted: dict[str, Any] = Field(default_factory=dict)
+    observed: dict[str, Any] = Field(default_factory=dict)
+    metrics: dict[str, Any] = Field(default_factory=dict)
+    verdict: Literal["good", "acceptable", "poor", "failed", "info"] = "info"
+    verified: bool = False
+    notes: list[str] = Field(default_factory=list)
+    ts: float = Field(default_factory=now)
