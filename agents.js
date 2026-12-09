@@ -1,5 +1,5 @@
 'use strict';
-// V37 AI agent bridge (Phase A). The browser simulation stays authoritative for vehicle movement and signal
+// V37/V38 AI agent bridge (Phases A and B). The browser simulation stays authoritative for vehicle movement and signal
 // phases; this module mirrors that state to the Python backend, sends operator-triggered incidents, and shows
 // what the backend's agents actually report. It never invents agent activity: everything in the monitor comes
 // from backend events. Off in ?preview and when WebSocket is unavailable.
@@ -8,7 +8,7 @@ const agentHub={
  url:'',ws:null,status:'offline',everConnected:false,retryTimer:0,retries:0,telemetryTimer:0,ref:0,
  agents:new Map(),incidents:new Map(),messages:[],tools:new Map(),timeline:[],state:null,llm:null,
  scenario:'road_accident',target:null,picking:false,selectedIncident:'',tab:'agents',memAgent:'coordinator',
- markers:new Map(),panel:null,dirty:false,notice:''
+ markers:new Map(),panel:null,dirty:false,notice:'',actions:new Map(),approvalMode:'operator',approvalChime:0
 };
 const AGENT_SCENARIOS={
  road_accident:{label:'Road accident',accepts:['road','junction'],hint:'Pick a road or choose a signal junction'},
@@ -54,6 +54,7 @@ function agentTelemetry(){
   vehicles.push({id:v.id,kind:v.kind,road:v.road.index,t:+v.t.toFixed(4),sign:v.sign||1,x:+x.toFixed(1),z:+z.toFixed(1),speed:+(v.velocity||0).toFixed(2),service:v.service||null,ambient:!!v.ambient});
  }
  const closures=typeof marketWorks!=='undefined'&&marketWorks?.closed&&marketWorks.road?[marketWorks.road.index]:[];
+ if(typeof responseClosureList==='function')for(const k of responseClosureList())if(!closures.includes(k))closures.push(k);
  return {sim_time:+(typeof signalClock!=='undefined'?signalClock:0).toFixed(2),vehicles,signals:junctions.map(j=>({id:j.id,phase:j.phase||'',mode:j.mode||'auto'})),closures};
 }
 
@@ -95,6 +96,7 @@ function agentHandle(m){
    agentHub.agents=new Map(d.agents.map(a=>[a.name,a]));agentHub.state=d.state;agentHub.llm=d.llm;
    agentHub.incidents=new Map((d.incidents||[]).map(i=>[i.id,i]));
    agentHub.messages=[];agentHub.tools=new Map();agentHub.timeline=[];
+   agentHub.actions=new Map((d.actions||[]).map(a=>[a.id,a]));agentHub.approvalMode=d.approval_mode||'operator';
    for(const ev of d.recent||[])agentRecord(ev,false);
    incidentScenes.clear();
    for(const inc of agentHub.incidents.values()){agentSyncMarker(inc,false);if(inc.status!=='closed')agentAddScene(inc,false);}
@@ -102,9 +104,11 @@ function agentHandle(m){
   case 'city.ack':case 'state.summary':agentHub.state=d;break;
   case 'telemetry.ack':if(agentHub.state)agentHub.state.version=d.version;return;
   case 'incident.result':agentHub.notice=d.status==='duplicate'?'Duplicate alert: already active as '+d.incident.id+'.':'Created '+d.incident.id+'.';break;
-  case 'incident.closed':break;
   case 'error':agentHub.notice='Backend: '+(d.message||'error');break;
   case 'pong':return;
+  // An approved action from the backend's executor: apply it to this simulation and acknowledge.
+  case 'action.execute':{const r=typeof responseExecute==='function'?responseExecute(d):{ok:false,detail:'executor module missing'};agentSend('action.ack',{action_id:d.action_id,ok:r.ok,detail:r.detail});break;}
+  case 'incident.closed':break;
   default:agentRecord(m,true);
  }
  agentRender();
@@ -116,10 +120,19 @@ function agentRecord(ev,live){
  if(ev.type==='agent.status')agentHub.agents.set(d.name,d);
  else if(ev.type==='agent.message'){agentHub.messages.push(d);if(agentHub.messages.length>120)agentHub.messages.shift();}
  else if(ev.type==='tool.call'){agentHub.tools.set(d.id,d);if(agentHub.tools.size>80)agentHub.tools.delete(agentHub.tools.keys().next().value);}
+ else if(ev.type==='approval.mode')agentHub.approvalMode=d.mode;
+ else if(ev.type.startsWith('action.')&&d.action){
+  agentHub.actions.set(d.action.id,d.action);
+  if(live&&ev.type==='action.proposed'&&agentHub.approvalMode==='operator'&&performance.now()-agentHub.approvalChime>2500){
+   agentHub.approvalChime=performance.now();agentAlertSound('approval');
+   agentHub.notice=d.action.incident_id+': agents proposed actions - approve or reject them below.';
+  }
+  if(live&&ev.type==='action.executed'&&d.action.type==='dispatch_unit')agentAlertSound('dispatch');
+ }
  else if(ev.type==='incident.created'||ev.type==='incident.updated'||ev.type==='incident.duplicate'){
   const inc=d.incident;agentHub.incidents.set(inc.id,inc);
   agentSyncMarker(inc,live&&ev.type==='incident.created');
-  if(inc.status==='closed')agentRemoveScene(inc.id);else agentAddScene(inc,live&&ev.type==='incident.created');
+  if(inc.status==='closed'){agentRemoveScene(inc.id);if(typeof responseRelease==='function')responseRelease(inc.id);}else agentAddScene(inc,live&&ev.type==='incident.created');
   if(live&&ev.type==='incident.created'){agentHub.selectedIncident=inc.id;agentAlertSound(inc.type);agentAlertBanner(inc,false);}
   if(live&&ev.type==='incident.duplicate'){agentAlertSound('duplicate');agentAlertBanner(inc,true);}
  }
@@ -223,7 +236,8 @@ function agentDraw(){
  const p=agentHub.panel;if(!p||p.hidden)return;
  const st=agentHub.status,s=agentHub.state,llm=agentHub.llm;
  const $=id=>document.getElementById(id);
- $('agSound').textContent=agentAudio.on?'Alert sound: on':'Alert sound: off';$('agSound').classList.toggle('off',!agentAudio.on);
+ $('agSound').textContent=agentAudio.on?'Alert sound: on':'Alert sound: off';
+ $('agMode').textContent=agentHub.approvalMode==='auto'?'Approval: automatic':'Approval: operator';$('agMode').classList.toggle('auto',agentHub.approvalMode==='auto');$('agMode').disabled=st!=='online';$('agSound').classList.toggle('off',!agentAudio.on);
  $('agConn').className='ag-pill '+st;$('agConn').textContent=st==='online'?'Backend online':st==='connecting'?'Connecting...':'Backend offline';
  $('agMeta').textContent=st==='online'&&s?('State v'+s.version+' · '+s.roads+' roads · '+s.vehicles+' vehicles · explanations: '+(llm&&llm.available?llm.provider+' '+llm.model:'deterministic template')):
   st==='offline'?'Start the backend (backend/START-BACKEND.bat), then it connects automatically.':'';
@@ -240,7 +254,7 @@ function agentDraw(){
  $('agNotice').textContent=agentHub.notice;
  // incidents
  const list=[...agentHub.incidents.values()].filter(i=>i.status!=='closed').sort((a,b)=>b.created_at-a.created_at);
- $('agIncidents').innerHTML=list.length?list.map(i=>'<div class="ag-inc"><div><b>'+agentEsc(i.id)+'</b> '+agentEsc(AGENT_TYPE_LABEL[i.type])+' <span class="ag-chip">'+agentEsc(i.status.replace('_',' '))+'</span><div class="ag-sub">'+agentEsc(i.location.name)+(i.summary?' — '+agentEsc(i.summary):'')+'</div></div><div class="ag-incb"><button data-fly="'+agentEsc(i.id)+'">Fly to</button><button data-close="'+agentEsc(i.id)+'">Close</button></div></div>').join(''):'<div class="ag-empty">No active incidents.</div>';
+ $('agIncidents').innerHTML=list.length?list.map(i=>'<div class="ag-incw"><div class="ag-inc"><div><b>'+agentEsc(i.id)+'</b> '+agentEsc(AGENT_TYPE_LABEL[i.type])+' <span class="ag-chip">'+agentEsc(i.status.replace('_',' '))+'</span><div class="ag-sub">'+agentEsc(i.location.name)+(i.summary?' — '+agentEsc(i.summary):'')+'</div></div><div class="ag-incb"><button data-fly="'+agentEsc(i.id)+'">Fly to</button><button data-close="'+agentEsc(i.id)+'">Close</button></div></div>'+agentActionsHtml(i)+'</div>').join(''):'<div class="ag-empty">No active incidents.</div>';
  // tabs
  for(const b of p.querySelectorAll('[data-tab]'))b.classList.toggle('on',b.dataset.tab===agentHub.tab);
  const body=$('agBody');
@@ -261,7 +275,7 @@ function agentDraw(){
 }
 // Messages are shown as the packets the agents actually exchanged: sender, recipient, kind, content and data,
 // exactly as the backend published them. The strip on top animates the latest hand-over.
-const AGENT_KIND_COL={report:'#38bdf8',delegate:'#f59e0b',request:'#a78bfa',inform:'#94a3b8',notice:'#f87171'};
+const AGENT_KIND_COL={report:'#38bdf8',delegate:'#f59e0b',request:'#a78bfa',inform:'#94a3b8',notice:'#f87171',propose:'#22c55e'};
 function agentMsgPacket(m){
  const pad=k=>(k+':').padEnd(11,' '),open=agentHub.openMsgs&&agentHub.openMsgs.has(m.id);
  const keys=m.data&&typeof m.data==='object'?Object.keys(m.data):[];
@@ -282,12 +296,44 @@ function agentMessagesHtml(){
   '</span><span class="ag-wire"><i></i><em>'+agentEsc(m.kind)+'</em></span><span class="ag-node">'+agentEsc(agentTitle(m.recipient))+'</span></div></div>';
  return flow+list.slice().reverse().map(agentMsgPacket).join('');
 }
-function agentTitle(n){return agentHub.agents.get(n)?.title||(n==='all'?'All agents':n);}
+function agentTitle(n){return agentHub.agents.get(n)?.title||({all:'All agents',operator:'Operator',executor:'Executor',policy_gate:'Policy gate','auto-approval':'Auto-approval'})[n]||n;}
+// ---------- Phase B: proposed actions, policy checks and operator approval ----------
+const AGENT_ACTION_ORDER={dispatch_unit:0,set_route:1,close_road:2,signal_priority:3};
+const AGENT_ACTION_STATUS={awaiting_operator:'needs approval',policy_rejected:'blocked by rules',approved:'approved',rejected:'rejected',executing:'executing',executed:'done',failed:'failed',released:'released',proposed:'proposed'};
+function agentActionLabel(a){
+ const p=a.params||{};
+ if(a.type==='dispatch_unit')return 'Dispatch '+(p.label||'unit')+' '+p.unit+(p.eta_s!=null?' · ETA '+Math.round(p.eta_s)+' s':'');
+ if(a.type==='set_route')return 'Route for '+p.unit+' · '+Math.round(p.length_m||0)+' m, '+(p.steps||[]).length+' road segments'+(p.eta_s!=null?' · '+Math.round(p.eta_s)+' s':'');
+ if(a.type==='signal_priority')return 'Green '+p.axis+' at '+p.junction+(p.unit?' for '+p.unit:'')+' · '+p.hold_s+' s';
+ if(a.type==='close_road')return 'Close road '+p.road+' to new traffic';
+ return a.type;
+}
+function agentActionsHtml(inc){
+ const acts=[...agentHub.actions.values()].filter(a=>a.incident_id===inc.id).sort((a,b)=>AGENT_ACTION_ORDER[a.type]-AGENT_ACTION_ORDER[b.type]||a.created_at-b.created_at);
+ if(!acts.length)return '';
+ const waiting=acts.filter(a=>a.status==='awaiting_operator'),id=agentEsc(inc.id);
+ const rows=acts.map(a=>{
+  const checks=a.checks||[],bad=checks.filter(c=>!c.ok),res=a.result&&typeof a.result==='object'?a.result.detail:a.result;
+  return '<div class="ag-act s-'+agentEsc(a.status)+'"><div class="ag-row"><b>'+agentEsc(agentActionLabel(a))+'</b><span class="ag-ast">'+agentEsc(AGENT_ACTION_STATUS[a.status]||a.status)+'</span></div>'+
+   '<div class="ag-sub">'+agentEsc(agentTitle(a.agent))+' · '+agentEsc(a.rationale)+'</div>'+
+   '<div class="ag-chk'+(bad.length?' bad':'')+'">Policy gate: '+(checks.length?(bad.length?agentEsc(bad.map(c=>c.rule+' ('+c.detail+')').join('; ')):checks.length+'/'+checks.length+' rules passed'):'not checked')+
+   (a.decided_by?' · '+agentEsc((a.status==='rejected'?'rejected':'approved')+' by '+a.decided_by):'')+(res&&a.status!=='awaiting_operator'?' · '+agentEsc(res):'')+'</div>'+
+   (a.status==='awaiting_operator'?'<div class="ag-actb"><button data-approve="'+id+'|'+agentEsc(a.id)+'">Approve</button><button data-reject="'+id+'|'+agentEsc(a.id)+'">Reject</button></div>':'')+'</div>';
+ }).join('');
+ return '<div class="ag-acts"><div class="ag-acth"><span>Agent proposals</span>'+(waiting.length?'<span class="ag-wait">'+waiting.length+' waiting for you</span>':'')+'</div>'+rows+
+  (waiting.length>1?'<div class="ag-actall"><button data-approveall="'+id+'">Approve all ('+waiting.length+')</button><button data-rejectall="'+id+'">Reject all</button></div>':'')+'</div>';
+}
+function agentDecide(incident,ids,decision){
+ if(!agentSend('action.decide',{incident_id:incident,action_ids:ids,decision})){agentHub.notice='Not connected to the agent backend.';return;}
+ agentHub.notice=(decision==='approve'?'Approved':'Rejected')+(ids.length?' '+ids.length+' action(s)':' all waiting actions')+' for '+incident+'.';
+}
 function agentEventText(e){
  const d=e.data||{};
  if(e.type==='agent.status')return agentTitle(d.name)+': '+d.status+(d.task?' — '+d.task:'');
  if(e.type==='agent.message')return agentTitle(d.sender)+' → '+agentTitle(d.recipient)+': '+d.content;
  if(e.type==='tool.call')return agentTitle(d.agent)+' '+d.tool+' ('+d.status+')';
+ if(d.action)return agentActionLabel(d.action)+' — '+(AGENT_ACTION_STATUS[d.action.status]||d.action.status)+(d.note?' ('+d.note+')':'');
+ if(e.type==='approval.mode')return 'approval mode: '+d.mode;
  if(d.incident)return d.incident.status+(d.incident.summary?' — '+d.incident.summary:'');
  return '';
 }
@@ -313,7 +359,16 @@ function agentBuildPanel(){
  '.ag-tgt{display:flex;gap:6px;align-items:center;margin-top:8px}#agTarget{flex:1;padding:5px 8px;border-radius:8px;background:rgba(255,255,255,.08);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#agTarget.none{color:#8aa0a3;font-weight:400}'+
  '#agPick.on{background:#1e3a8a;border-color:#3b82f6}#agHint{margin-top:6px;color:#8aa0a3;font-size:11px}#agChoose,#agSeverity,#agIncSel,.ag-memctl select{width:100%;margin-top:6px;background:#1b2b2f;color:#e6eef0;border:1px solid rgba(255,255,255,.16);border-radius:8px;padding:4px}'+
  '.ag-go{display:flex;gap:6px;margin-top:6px}.ag-go select{flex:0 0 120px;margin:0}#agGo{flex:1;background:#b91c1c;border-color:#ef4444;font-weight:700}#agGo:disabled{opacity:.4;cursor:default}#agNotice{margin-top:6px;color:#fcd34d;min-height:14px}'+
- '#agIncidents{margin-top:6px;max-height:132px;overflow:auto}.ag-inc .ag-sub{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}.ag-inc{display:flex;justify-content:space-between;gap:6px;padding:6px 0;border-top:1px solid rgba(255,255,255,.06)}.ag-incb{display:flex;flex-direction:column;gap:3px}.ag-incb button{padding:2px 7px}'+
+ '#agIncidents{margin-top:6px;max-height:min(460px,52vh);overflow:auto}.ag-incw{border-top:1px solid rgba(255,255,255,.06)}.ag-incw .ag-inc{border-top:0}'+
+ '.ag-acts{margin:2px 0 8px;padding:7px;border-radius:10px;background:rgba(0,0,0,.22);border:1px solid rgba(255,255,255,.07)}.ag-acth{display:flex;justify-content:space-between;font:700 10px system-ui;letter-spacing:.08em;text-transform:uppercase;color:#8fb3b5;margin-bottom:4px}'+
+ '.ag-wait{color:#fde68a;animation:agBlink2 1.2s ease-in-out infinite}@keyframes agBlink2{50%{opacity:.45}}'+
+ '.ag-act{padding:5px 6px;margin-top:4px;border-radius:8px;border-left:3px solid #64748b;background:rgba(255,255,255,.03)}.ag-act b{font-size:11.5px}.ag-ast{font:700 9.5px system-ui;text-transform:uppercase;letter-spacing:.05em;white-space:nowrap;color:#cbd5e1}'+
+ '.ag-act.s-awaiting_operator{border-color:#f59e0b}.ag-act.s-awaiting_operator .ag-ast{color:#fde68a}.ag-act.s-executed{border-color:#22c55e}.ag-act.s-executed .ag-ast{color:#86efac}.ag-act.s-executing,.ag-act.s-approved{border-color:#3b82f6}'+
+ '.ag-act.s-rejected,.ag-act.s-policy_rejected,.ag-act.s-failed{border-color:#ef4444;opacity:.8}.ag-act.s-rejected .ag-ast,.ag-act.s-policy_rejected .ag-ast,.ag-act.s-failed .ag-ast{color:#fca5a5}.ag-act.s-released{opacity:.55}'+
+ '.ag-chk{margin-top:2px;font-size:10.5px;color:#86efac}.ag-chk.bad{color:#fca5a5}.ag-actb,.ag-actall{display:flex;gap:5px;margin-top:5px}.ag-actb button,.ag-actall button{flex:1;border-radius:7px;padding:3px 6px;font:600 11px system-ui;cursor:pointer;border:1px solid rgba(255,255,255,.18);color:#fff}'+
+ '[data-approve],[data-approveall]{background:#166534;border-color:#22c55e!important}[data-reject],[data-rejectall]{background:rgba(127,29,29,.75);border-color:#ef4444!important}[data-approve]:hover,[data-approveall]:hover{background:#15803d}'+
+ '.ag-mode{background:rgba(59,130,246,.18);color:#bfdbfe}.ag-mode.auto{background:rgba(245,158,11,.22);color:#fde68a}.ag-mode:disabled{opacity:.5}'+
+ '.ag-inc .ag-sub{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}.ag-inc{display:flex;justify-content:space-between;gap:6px;padding:6px 0;border-top:1px solid rgba(255,255,255,.06)}.ag-incb{display:flex;flex-direction:column;gap:3px}.ag-incb button{padding:2px 7px}'+
  '.ag-chip{padding:0 6px;border-radius:6px;background:rgba(239,68,68,.18);color:#fecaca;font-size:10px}.ag-tabs{position:sticky;top:0;z-index:1;display:flex;gap:4px;padding:8px 14px 6px;background:rgba(14,26,30,.97)}.ag-tabs button{flex:1;padding:4px 2px}.ag-tabs button.on{background:#155e63;border-color:#2dd4bf}'+
  '#agBody{padding:8px 14px 12px;min-height:160px}.ag-agent{display:flex;gap:9px;padding:7px 0;border-bottom:1px solid rgba(255,255,255,.06)}'+
  '.ag-ico{flex:none;width:28px;height:28px;border-radius:50%;display:grid;place-items:center;background:color-mix(in srgb,var(--c) 22%,transparent);border:2px solid var(--c)}.ag-ico svg{width:15px;height:15px;fill:none;stroke:#e6eef0;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}'+
@@ -343,7 +398,7 @@ function agentBuildPanel(){
  '@media(max-width:900px){#agentPanel{top:auto;bottom:70px;right:8px;width:calc(100vw - 16px);max-height:55vh}}';
  document.head.appendChild(css);
  const p=document.createElement('section');p.id='agentPanel';p.hidden=true;p.setAttribute('aria-label','AI Agent Monitor');
- p.innerHTML='<div class="ag-head"><div class="ag-top"><h3>AI Agent Monitor · Phase A</h3><span><button id="agSound" class="ag-snd" title="Alert sound"></button> <span id="agConn" class="ag-pill">Backend offline</span></span></div><div id="agMeta"></div></div>'+
+ p.innerHTML='<div class="ag-head"><div class="ag-top"><h3>AI Agent Monitor · Phase B</h3><span><button id="agMode" class="ag-snd ag-mode" title="Who approves agent actions"></button> <button id="agSound" class="ag-snd" title="Alert sound"></button> <span id="agConn" class="ag-pill">Backend offline</span></span></div><div id="agMeta"></div></div>'+
   '<div class="ag-sec"><h3>Emergency scenario (simulated)</h3><div class="ag-scen" style="margin-top:7px">'+Object.entries(AGENT_SCENARIOS).map(([k,v])=>'<button data-sc="'+k+'">'+v.label+'</button>').join('')+'</div>'+
   '<div class="ag-tgt"><span id="agTarget" class="none">No target selected</span><button id="agPick">Pick on map</button></div><div id="agHint"></div><select id="agChoose"></select>'+
   '<div class="ag-go"><select id="agSeverity" title="Severity"><option value="1">Severity 1</option><option value="2">Severity 2</option><option value="3" selected>Severity 3</option><option value="4">Severity 4</option><option value="5">Severity 5</option></select><button id="agGo" disabled>Trigger incident</button></div>'+
@@ -359,6 +414,12 @@ function agentBuildPanel(){
   else if(b.dataset.tab){agentHub.tab=b.dataset.tab;document.getElementById('agBody').innerHTML='';}
   else if(b.dataset.fly)agentFly(b.dataset.fly);
   else if(b.dataset.close)agentSend('incident.close',{id:b.dataset.close});
+  else if(b.dataset.approve||b.dataset.reject){const [inc,aid]=(b.dataset.approve||b.dataset.reject).split('|');agentDecide(inc,[aid],b.dataset.approve?'approve':'reject');}
+  else if(b.dataset.approveall)agentDecide(b.dataset.approveall,[],'approve');
+  else if(b.dataset.rejectall)agentDecide(b.dataset.rejectall,[],'reject');
+  else if(b.id==='agMode'){const mode=agentHub.approvalMode==='auto'?'operator':'auto';
+   if(mode==='auto'&&!confirm('Automatic approval: actions that pass the policy rules are executed without asking you. Continue?'))return;
+   agentSend('approval.mode',{mode});}
   else if(b.id==='agMemLoad'){agentLoadMemory();return;}
   else if(b.id==='agSound'){agentAudio.on=!agentAudio.on;try{localStorage.setItem('urbanmind.alertSound',agentAudio.on?'on':'off');}catch{}if(agentAudio.on)agentAlertSound('duplicate');}
   agentRender();
@@ -421,10 +482,10 @@ function agentAddScene(inc,live){
 function agentRemoveScene(id){incidentScenes.delete(id);}
 // Called by trafficStep for every vehicle: distance it may still travel before the crash ahead of it.
 function incidentGap(v){
- if(!incidentScenes.size)return Infinity;
- let gap=Infinity;
+ let gap=v.mission&&typeof missionGap==='function'?missionGap(v):Infinity;
+ if(!incidentScenes.size)return gap;
  for(const scene of incidentScenes.values())for(const p of scene.parts){
-  if(p.type!=='road_accident'||p.road!==v.road||scene.ignore.has(v))continue;
+  if(p.type!=='road_accident'||p.road!==v.road||scene.ignore.has(v)||(v.mission&&v.mission.incident===scene.id))continue;
   const r=p.road,prog=v.sign===1?p.s:r.len-p.s,d=prog-v.t*r.len;
   if(d<-6)continue;
   const half=(typeof shownLengths!=='undefined'?shownLengths[v.kind]:8)/2;
@@ -439,6 +500,7 @@ function agentLyingPerson(out,x,y,z,rot,cloth,skin){
  put(.11,0,-.42,.15,.17,.82,'#3a3f4a');put(-.13,0,-.38,.15,.17,.82,'#3a3f4a');
 }
 function drawIncidents(out){
+ if(typeof responseDraw==='function')responseDraw(out);
  if(!incidentScenes.size)return;
  const T=performance.now()/1000,VS=typeof vehicleScale==='number'?vehicleScale:1,PS=typeof peopleScale==='number'?peopleScale:1;
  const ease=x=>x<=0?0:x>=1?1:1-(1-x)**3;
@@ -618,6 +680,8 @@ function agentAlertSound(kind){
  if(kind==='road_accident'||kind==='compound'){agentCrash(c,out,t);t+=.45;for(let i=0;i<4;i++){agentTone(c,out,{f0:960,t,dur:.28});agentTone(c,out,{f0:720,t:t+.3,dur:.28});t+=.6;}}
  else if(kind==='building_fire')for(let i=0;i<10;i++){agentTone(c,out,{f0:1050,t,dur:.12,vol:.2});t+=.2;}
  else if(kind==='power_outage'){agentTone(c,out,{type:'sawtooth',f0:320,f1:45,t,dur:.9,vol:.25});t+=1;for(let i=0;i<2;i++){agentTone(c,out,{f0:440,t,dur:.18});t+=.3;}}
+ else if(kind==='approval'){for(const [f,dt] of [[784,0],[988,.16],[1175,.32]])agentTone(c,out,{type:'sine',f0:f,t:t+dt,dur:.22,vol:.2});}
+ else if(kind==='dispatch'){for(let i=0;i<3;i++){agentTone(c,out,{type:'triangle',f0:650,f1:1250,t,dur:.42,vol:.2});agentTone(c,out,{type:'triangle',f0:1250,f1:650,t:t+.42,dur:.42,vol:.2});t+=.84;}}
  else if(kind==='traffic_congestion'){for(let i=0;i<2;i++){agentTone(c,out,{type:'sawtooth',f0:415,t,dur:.32,vol:.18});agentTone(c,out,{type:'sawtooth',f0:523,t,dur:.32,vol:.12});t+=.45;}}
  else agentTone(c,out,{type:'sine',f0:660,t,dur:.18,vol:.18});
 }

@@ -244,8 +244,9 @@ function drawStreetVehicle(out,v,x,y,z,heading,detail=true){
     }
    }
   }
-  if(!bus){const yy=car?1.60:medical?2.44:2.38;
-   for(const side of [-1,1])put(side*.19,yy,truck?d*.34:0,.37,.15,.28,side<0?'#aa493e':'#496f91','coach');}
+  if(!bus){const yy=car?1.60:medical?2.44:2.38,siren=!!v.mission,ph=Math.floor((typeof movement!=='undefined'?movement.tick:0)*6)%2;
+   for(const side of [-1,1]){const lit=siren&&(side<0)===(ph===0);
+    put(side*.19,yy,truck?d*.34:0,.37,.15,.28,side<0?(lit?'#ff2418':'#aa493e'):(lit?'#2a7bff':'#496f91'),'coach');if(lit)out.at(-1).emits=true;}}
  }
  for(const side of [-1,1]){
   put(side*w*.33,.69,d*.473,w*.20,.14,.11,night?'#fff4cf':light,'coach');if(night)out.at(-1).emits=true;

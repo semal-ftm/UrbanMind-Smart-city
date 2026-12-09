@@ -2,6 +2,11 @@
 
     vision_report -> assess -> (conditional fan-out to the required specialists only) -> collect -> summarize
 
+  Phase B specialists (Emergency, Routing, Traffic) run in the `respond` node in dependency order: the
+  Emergency Agent picks units using Routing Agent travel times, the Routing Agent proposes their routes, and
+  the Traffic Agent proposes signal priority along those routes and closures. They only *propose*: the
+  proposals go to the policy gate and the operator; nothing here touches the simulation.
+
 - The graph state is the shared incident state. It is checkpointed per incident (thread_id = incident id),
   and each agent's slice of it (`working[agent]`) is that agent's working memory.
 - `assess` decides which specialists to activate from procedural rules plus real city context (facility type,
@@ -26,6 +31,7 @@ from ..state import CityState
 from .registry import SPECS
 
 SPECIALISTS = ("traffic", "routing", "emergency", "energy", "knowledge", "evaluator")
+RESPONSE_TEAM = ("emergency", "routing", "traffic")   # run in this order inside `respond`
 
 BASE_RULES: dict[str, list[str]] = {
     "road_accident": ["traffic", "routing", "emergency", "knowledge"],
@@ -77,8 +83,9 @@ def resolve_conflicts(proposals: list[dict[str, Any]]) -> dict[str, Any]:
 class CoordinatorAgent:
     name = "coordinator"
 
-    def __init__(self, state: CityState, runtime: AgentRuntime, memory: AgentMemory, llm: LLMProvider):
+    def __init__(self, state: CityState, runtime: AgentRuntime, memory: AgentMemory, llm: LLMProvider, team: Optional[dict[str, Any]] = None):
         self.city, self.runtime, self.memory, self.llm = state, runtime, memory, llm
+        self.team = team or {}
         memory.set_rule("activation_rules", BASE_RULES)
         memory.set_rule("conditional_rules", CONDITIONAL_RULES)
         memory.set_rule("conflict_resolution", "one proposal per resource: highest priority, then highest utility")
@@ -93,11 +100,13 @@ class CoordinatorAgent:
         for agent in SPECIALISTS:
             g.add_node(f"delegate_{agent}", self._delegate_node(agent))
             g.add_edge(f"delegate_{agent}", "collect")
+        g.add_node("respond", self._respond)
+        g.add_edge("respond", "collect")
         g.add_node("collect", self._collect)
         g.add_node("summarize", self._summarize)
         g.add_edge(START, "vision_report")
         g.add_edge("vision_report", "assess")
-        g.add_conditional_edges("assess", self._route, [f"delegate_{a}" for a in SPECIALISTS] + ["collect"])
+        g.add_conditional_edges("assess", self._route, [f"delegate_{a}" for a in SPECIALISTS] + ["respond", "collect"])
         g.add_edge("collect", "summarize")
         g.add_edge("summarize", END)
         return g.compile(checkpointer=self.checkpointer)
@@ -139,15 +148,63 @@ class CoordinatorAgent:
         return {"context": {"components": context}, "required": required, "reasons": reasons,
                 "working": {"coordinator": {"required": required, "reasons": reasons, "context": context}}}
 
+    def _live(self, agent: str) -> bool:
+        return SPECS[agent].implemented and agent in self.team
+
     def _route(self, s: IncidentState) -> list[str]:
-        return [f"delegate_{a}" for a in s.get("required", [])] or ["collect"]
+        required = s.get("required", [])
+        targets = [f"delegate_{a}" for a in required if not self._live(a)]
+        if any(self._live(a) for a in required):
+            targets.append("respond")
+        return targets or ["collect"]
+
+    async def _respond(self, s: IncidentState) -> dict[str, Any]:
+        inc, required = s["incident"], s.get("required", [])
+        reasons = s.get("reasons", {})
+        proposals: list[dict[str, Any]] = []
+        delegations: list[dict[str, Any]] = []
+        dispatches: list[dict[str, Any]] = []
+        routes: list[dict[str, Any]] = []
+        for agent in RESPONSE_TEAM:
+            if agent not in required or not self._live(agent):
+                continue
+            task = "; ".join(reasons.get(agent, []))
+            await self.runtime.message("coordinator", agent, "delegate", self._brief(agent, inc, dispatches), inc["id"], {"task": task})
+            try:
+                if agent == "emergency":
+                    out = await self.team["emergency"].plan(inc)
+                    dispatches, new = out["dispatches"], out["proposals"]
+                elif agent == "routing":
+                    new = await self.team["routing"].propose(self.runtime, inc, dispatches)
+                    routes = new
+                else:
+                    new = await self.team["traffic"].propose(inc, routes)
+            except Exception as exc:  # recorded honestly; other specialists still run
+                await self.runtime.status(agent, "failed", "Planning failed", summary=f"{type(exc).__name__}: {exc}", incident_id=inc["id"])
+                delegations.append({"agent": agent, "task": task, "status": "failed", "reason": str(exc)})
+                continue
+            proposals.extend(new)
+            delegations.append({"agent": agent, "task": task, "status": "done", "proposals": len(new)})
+        working = {a: {"proposals": [p for p in proposals if p["agent"] == a]} for a in RESPONSE_TEAM if a in required}
+        return {"proposals": proposals, "delegations": delegations, "working": working}
+
+    @staticmethod
+    def _brief(agent: str, inc: dict[str, Any], dispatches: list[dict[str, Any]]) -> str:
+        where = inc["location"]["name"]
+        if agent == "emergency":
+            return f"Find and propose the fastest suitable unit(s) for {inc['type'].replace('_', ' ')} at {where}."
+        if agent == "routing":
+            units = ", ".join(d["unit"]["id"] for d in dispatches) or "no unit"
+            return f"Propose routes to {where} for {units}, with alternatives."
+        return f"Propose signal priority along the routes and keep traffic clear of {where}."
 
     def _delegate_node(self, agent: str):
         async def node(s: IncidentState) -> dict[str, Any]:
             inc, spec = s["incident"], SPECS[agent]
             task = "; ".join(s["reasons"].get(agent, []))
-            if not spec.implemented:
-                note = f"{spec.title} is not available until Phase {spec.phase}; no proposal was produced."
+            if not self._live(agent):
+                note = (f"{spec.title} is not available until Phase {spec.phase}; no proposal was produced." if not spec.implemented
+                        else f"{spec.title} is not connected in this deployment; no proposal was produced.")
                 await self.runtime.status(agent, "unavailable", task=task, summary=f"Requested for {inc['id']} - Phase {spec.phase}.",
                                           incident_id=inc["id"])
                 await self.runtime.message("coordinator", agent, "delegate", f"Delegation deferred: {note}", inc["id"],
@@ -174,6 +231,7 @@ class CoordinatorAgent:
             "required_specialists": [SPECS[a].title for a in s.get("required", [])],
             "deferred_specialists": [f"{SPECS[a].title} (Phase {SPECS[a].phase})" for a in deferred],
             "proposals": s.get("plan", {}).get("proposal_count", 0),
+            "proposed": [f"{p['type'].replace('_', ' ')} ({p['agent']})" for p in s.get("plan", {}).get("selected", [])],
         }
         summary = self._template(facts)
         source = "template"
@@ -225,8 +283,11 @@ class CoordinatorAgent:
         inc = f["incident"]
         text = (f"{inc['id']}: simulated {inc['type'].replace('_', ' ')} at {inc['location']} (severity {inc['severity']}). "
                 f"Specialists required: {', '.join(f['required_specialists']) or 'none'}.")
+        if f["proposed"]:
+            text += f" {len(f['proposed'])} action(s) proposed for the policy gate and operator approval."
         if f["deferred_specialists"]:
-            text += f" Not yet available: {', '.join(f['deferred_specialists'])}; no response actions have been proposed."
+            text += f" Not yet available: {', '.join(f['deferred_specialists'])}"
+            text += "." if f["proposed"] else "; no response actions have been proposed."
         if f["telemetry_supports_congestion"] is not None:
             text += " Live telemetry " + ("supports" if f["telemetry_supports_congestion"] else "does not currently show") + " congestion."
         return text

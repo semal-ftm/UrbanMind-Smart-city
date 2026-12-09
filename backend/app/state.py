@@ -20,7 +20,7 @@ from .models import Building, CityStatic, Location, Road, Target, Telemetry
 AUTHORITY = {
     "vehicle_movement": "threejs",
     "signal_phases": "threejs",
-    "road_closures": "threejs (read-only mirror; approved actions from Phase B)",
+    "road_closures": "threejs; agent-proposed closures only via policy gate + operator approval + executor",
     "incidents": "backend",
     "agent_state": "backend",
 }
@@ -33,6 +33,7 @@ class UnknownTarget(ValueError):
 class CityState:
     def __init__(self) -> None:
         self.version = 0
+        self.static_serial = 0  # changes only when the road network is (re)loaded
         self.loaded = False
         self.source = None
         self.roads: dict[int, Road] = {}
@@ -61,6 +62,7 @@ class CityState:
         self.graph = g
         self.loaded = True
         self.version += 1
+        self.static_serial += 1
         return self.summary()
 
     def ingest(self, telemetry: Telemetry) -> int:

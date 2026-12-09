@@ -147,7 +147,8 @@ class Observation(BaseModel):
 class Incident(BaseModel):
     id: str
     type: IncidentType
-    status: Literal["detected", "coordinating", "awaiting_specialists", "closed", "failed"] = "detected"
+    status: Literal["detected", "coordinating", "awaiting_specialists", "awaiting_approval", "responding", "on_scene",
+                    "closed", "failed"] = "detected"
     location: Location
     components: list[dict[str, Any]] = Field(default_factory=list)
     severity: int = 3
@@ -181,7 +182,7 @@ class AgentMessage(BaseModel):
     incident_id: Optional[str]
     sender: str
     recipient: str
-    kind: Literal["inform", "request", "delegate", "report", "notice"]
+    kind: Literal["inform", "request", "delegate", "report", "notice", "propose"]
     content: str
     data: dict[str, Any] = Field(default_factory=dict)
     ts: float = Field(default_factory=now)
@@ -196,3 +197,30 @@ class ToolCall(BaseModel):
     status: Literal["running", "ok", "error"] = "running"
     result: Any = None
     ts: float = Field(default_factory=now)
+
+
+# ---------- Phase B: actions proposed by agents ----------
+ActionType = Literal["dispatch_unit", "set_route", "signal_priority", "close_road"]
+ActionStatus = Literal["proposed", "policy_rejected", "awaiting_operator", "approved", "rejected", "executing", "executed",
+                       "failed", "released"]
+
+
+class Action(BaseModel):
+    """One proposal by a specialist agent. Agents only propose; the policy gate checks it, the operator (or the
+    auto-approval mode) approves it, and only the executor applies it through the simulation adapter."""
+    id: str
+    incident_id: str
+    agent: str
+    type: ActionType
+    resource: str
+    params: dict[str, Any] = Field(default_factory=dict)
+    priority: int = 0
+    utility: float = 0.0
+    rationale: str = ""
+    status: ActionStatus = "proposed"
+    checks: list[dict[str, Any]] = Field(default_factory=list)
+    decided_by: Optional[str] = None
+    result: Any = None
+    state_version: int = 0
+    created_at: float = Field(default_factory=now)
+    updated_at: float = Field(default_factory=now)

@@ -26,6 +26,12 @@ class IncidentService:
         self._serial = db.max_incident_number()
         self._obs_serial = 0
         self._tasks: set[asyncio.Task] = set()
+        self.executor = None  # set by the app (Phase B): receives proposals, releases actions on close
+
+    async def publish(self, incident: Incident) -> None:
+        incident.updated_at = time.time()
+        self.db.save_incident(incident.id, incident.model_dump(), incident.status)
+        await self.bus.publish("incident.updated", {"incident": incident.model_dump()}, incident.id)
 
     def active(self) -> list[Incident]:
         return [i for i in self.incidents.values() if i.status not in ("closed", "failed")]
@@ -95,7 +101,14 @@ class IncidentService:
             incident.required_agents = result.get("required", [])
             incident.summary, incident.summary_source = result.get("summary"), result.get("summary_source")
             deferred = any(d["status"] == "deferred" for d in result.get("delegations", []))
-            incident.status = "awaiting_specialists" if deferred else "coordinating"
+            selected = result.get("plan", {}).get("selected", [])
+            actions = await self.executor.submit(incident, selected) if self.executor and selected else []
+            if incident.status in ("responding", "on_scene"):
+                pass  # auto-approval already executed something
+            elif any(a.status == "awaiting_operator" for a in actions):
+                incident.status = "awaiting_approval"
+            else:
+                incident.status = "awaiting_specialists" if deferred else "coordinating"
         except Exception as exc:
             log.exception("coordination failed for %s", incident.id)
             incident.status = "failed"
@@ -110,6 +123,8 @@ class IncidentService:
         if not incident:
             return None
         incident.status, incident.updated_at = "closed", time.time()
+        if self.executor:
+            await self.executor.release(incident_id)
         self.db.save_incident(incident.id, incident.model_dump(), incident.status)
         await self.bus.publish("incident.updated", {"incident": incident.model_dump()}, incident.id)
         # Agents requested for this incident go back to their resting state.

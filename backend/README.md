@@ -1,6 +1,13 @@
-# UrbanMind-X agent backend (Phase A)
+# UrbanMind-X agent backend (Phase B)
 
-A Python service that the existing Three.js city connects to. It receives the city's state, runs the Vision and Coordinator agents on operator-triggered (simulated) incidents and streams every agent status, message and tool call to the AI Agent Monitor in the browser.
+A Python service that the existing Three.js city connects to. It receives the city's state and runs five agents on operator-triggered (simulated) incidents: Vision, Coordinator, Emergency, Routing and Traffic. It streams every agent status, message, tool call and action to the AI Agent Monitor in the browser.
+
+Agents only **propose** actions. Each proposal goes through the same path:
+
+```
+agent proposal -> policy gate (fixed rules) -> operator Approve / Reject -> policy gate again
+               -> executor -> browser simulation applies it -> acknowledgement -> executed / failed
+```
 
 ## Start it
 
@@ -37,8 +44,8 @@ python -m pytest -q
 | State | Authoritative | Notes |
 |---|---|---|
 | Vehicle movement, signal phases | Browser simulation (`ThreeJsAdapter`) | The backend keeps a read-only, numbered mirror (`state.version`) and runs no traffic model of its own. |
-| Road closures | Browser (mirror) | From Phase B, closures change only through approved actions applied by the executor. |
-| Incidents, agent state, memory | Backend | |
+| Road closures | Browser | Agent closures happen only through approved actions applied by the executor. The browser reports every closure in telemetry. |
+| Incidents, agent state, memory, actions | Backend | |
 
 A future `SumoAdapter` (Phase D) takes over vehicle movement and signals; the browser then becomes a viewer.
 
@@ -55,14 +62,19 @@ app/
   memory.py        per-agent namespaces: working / episodic / semantic / procedural
   runtime.py       agent status, messages and tool calls (all published)
   llm.py           one shared Groq client, explanations only
-  incidents.py     observation -> Vision -> incident -> Coordinator graph
+  incidents.py     observation -> Vision -> incident -> Coordinator graph -> executor
+  policy.py        deterministic policy gate (fixed rules, no LLM)
+  executor.py      approval, execution through the adapter, unit reports, release
   agents/
     registry.py    contracts for all eight agents (inputs, outputs, activation, tools)
     vision.py      Vision Agent (+ SimulatedEventSource, CctvSource interface)
-    coordinator.py Coordinator Agent (LangGraph StateGraph, conditional fan-out)
+    coordinator.py Coordinator Agent (LangGraph StateGraph, conditional fan-out, `respond` node)
+    emergency.py   Emergency Agent (unit registry, fastest available unit, no double assignment)
+    routing.py     Routing Agent (directed road graph, Dijkstra, Yen alternatives, detour check)
+    traffic.py     Traffic Agent (signal priority utility, road closure, congestion green)
   adapters/
     base.py        SimulationAdapter protocol
-    threejs.py     browser simulation adapter (current)
+    threejs.py     browser simulation adapter (sends approved actions, waits for acknowledgements)
     sumo.py        SUMO/TraCI adapter (Phase D, not implemented)
 tests/             pytest suite (synthetic grid city)
 ```
@@ -82,7 +94,54 @@ tests/             pytest suite (synthetic grid city)
 - `assess` combines procedural rules with real context: facility type, power zone, hospitals and signal junctions in that zone, and the access road's live load. It activates only the specialists those facts call for.
 - The graph state is checkpointed per incident (`thread_id` = incident ID). Each agent's slice of it is that agent's working memory.
 
-The other six agents are registered with their contracts and show as **unavailable**. The Coordinator records each delegation to them as *deferred* and produces **no proposals** for them.
+## Agents in Phase B
+
+The Coordinator's `respond` node runs these three in dependency order.
+
+**Emergency Agent** (goal-based):
+- **Unit registry:** the simulation's own ambulances, fire engines and police cars, read from live telemetry.
+- **Units needed:** set by rules.
+  - Road accident: an ambulance, plus a police car at severity 3 or more.
+  - Building fire: a fire engine, plus an ambulance at severity 4 or more.
+- **Choosing a unit:** for each needed service it asks the Routing Agent for travel times of the nearest five free units, and proposes the fastest one.
+- A unit stays assigned to one incident until that incident is closed.
+
+**Routing Agent** (search-based):
+- **Road graph:** a directed graph of the roads, with one-way rules.
+- **Costs:** road length at free speed, plus 2 s per intersection, plus a penalty for stopped and moving vehicles on that road from live telemetry.
+- **Routes:** Dijkstra, plus up to three Yen alternatives for comparison. Routes are road-by-road steps the browser can drive.
+- **Destination:** at an accident, units approach on the side of the road that isn't blocked.
+- **Detour check:** used before any road closure.
+
+**Traffic Agent** (utility-based):
+- **Signal priority** for each signal junction on a unit's route:
+  `utility = unit priority × expected red wait saved − held cross-traffic vehicles × hold time × weight`
+  It proposes only when the utility is positive.
+- **Road closure:** it closes the accident road to new traffic, but only when a detour exists.
+- **Congestion:** it extends green for the congested approach.
+- **Power outage:** it proposes nothing, because dark signals already run as all-way stops in the simulation. It says so in a message.
+
+**Policy gate** (`policy.py`, no AI) checks every action when it is proposed, and again just before it is executed:
+- only the defined parameters are present;
+- telemetry is at most 10 s old and the proposal at most 180 s old;
+- the incident is still active;
+- the unit exists, is the right kind and is free;
+- the route steps exist, connect to each other, follow one-way rules and avoid closed roads;
+- the route starts on the unit's current road (checked at execution);
+- signal hold: a known junction, axis NS or EW, 5–40 s, not held by another incident, at most 12 per incident;
+- road closure: not a bridge, not already closed, a detour exists, at most 1 per incident.
+
+**Executor** (`executor.py`):
+- **Dispatch:** just before execution, the Routing Agent re-plans from where the unit is *now*, because it kept driving while the operator decided. The new route is checked again before it is sent.
+- **Confirmation:** the browser applies each action and acknowledges it. No acknowledgement means the action failed. A late acknowledgement is recorded as such.
+- **Unit reports:** the browser reports when a unit arrives. The incident becomes `on_scene`, and the actual and predicted travel times go to the Emergency Agent's episodic memory. A unit that leaves its route is re-routed within the approved dispatch, still through the policy rules.
+- **Release:** closing an incident releases its units, closures and signal holds.
+
+**Approval modes:**
+- `operator` (default): nothing runs until you click Approve.
+- `auto`: actions that pass the policy gate run straight away. The monitor asks you to confirm before switching to it.
+
+The Energy, Knowledge and Evaluator agents (Phase C) are registered and show as **unavailable**. The Coordinator records each delegation to them as *deferred*.
 
 ## WebSocket protocol (`/ws`)
 
@@ -92,8 +151,12 @@ The other six agents are registered with their contracts and show as **unavailab
 |---|---|
 | `city.static` | Roads, junctions, facilities, power zones and buildings. Sent once per connection. |
 | `city.telemetry` | Vehicles, signals and closures. About once a second. |
-| `incident.create` | `{type, target:{kind,id,name}, severity}` |
+| `incident.create` | `{type, target:{kind,id,name,x,z}, severity}` |
 | `incident.close` | `{id}` |
+| `action.decide` | `{incident_id, action_ids (empty = all waiting), decision: approve or reject}` |
+| `approval.mode` | `{mode: operator or auto}` |
+| `action.ack` | `{action_id, ok, detail}`: the simulation applied an action, or refused it. |
+| `unit.event` | `{unit, incident, event: arrived or off_route, road, sign, t}` |
 | `ping` | — |
 
 **Backend → browser:**
@@ -109,9 +172,10 @@ The other six agents are registered with their contracts and show as **unavailab
 | `tool.call` | A tool call starts or finishes. |
 | `incident.created`, `incident.updated`, `incident.duplicate` | Incident lifecycle changes. |
 | `incident.result` | Reply to `incident.create`. |
+| `action.proposed`, `action.approved`, `action.rejected`, `action.executing`, `action.executed`, `action.failed`, `action.updated`, `action.released` | Action lifecycle. Each carries the action with its policy checks. |
+| `action.execute` | Sent only to the simulation tab: apply an approved action. |
+| `approval.mode` | The approval mode changed. |
 | `error` | A message was rejected. |
-
-**Reserved for Phase B:** `action.proposed`, `action.approved`, `action.rejected` and `action.executed`.
 
 ## REST
 
@@ -126,10 +190,15 @@ The other six agents are registered with their contracts and show as **unavailab
 | `POST /api/incidents` | Create an incident. |
 | `POST /api/incidents/{id}/close` | Close an incident. |
 | `GET /api/memory/{agent}?incident_id=` | The agent's memory. |
+| `GET /api/actions?incident_id=` | Actions with their status and policy checks. |
+| `POST /api/incidents/{id}/actions/approve` or `.../reject` | Decide all waiting actions. |
+| `GET /api/policy` | Policy gate rules and the approval mode. |
 
-## Known limitations (Phase A)
+## Known limitations (Phase B)
 
-- **No response actions:** no proposals are made and nothing is executed. The policy gate, executor, Traffic, Routing and Emergency agents arrive in Phase B.
+- **Fire and outage responses are partial:** a fire gets a fire engine with a route and signal priority. Power isolation, hospital backup power and fire-scene actions need the Energy agent (Phase C).
+- **One simulation tab:** actions go to the browser tab that last sent the city. Other tabs only watch.
+- **Arrival times use wall-clock time:** they become inaccurate if the browser tab is paused or throttled.
 - **Simulated incidents only:** they come from the scenario controls. No video or CCTV processing.
 - **Working memory isn't persistent:** it uses LangGraph's in-memory checkpointer and is lost when the backend restarts. Episodic, semantic and procedural memory, incidents and the timeline persist in SQLite.
 - **Incidents reload only from the browser's view:** after a backend restart, earlier incidents are in SQLite but aren't loaded back into the live registry.
@@ -138,19 +207,13 @@ The other six agents are registered with their contracts and show as **unavailab
 
 ## Remaining checklist
 
-**Phase B**
-- Traffic Agent: signal-phase proposals with delay and emergency-priority utility.
-- Routing Agent: Dijkstra/A* on the NetworkX graph, avoiding closures, with alternatives and ETAs.
-- Emergency Agent: unit registry from the research fleet's service vehicles, nearest unit by route time, no double assignment.
-- Deterministic policy gate:
-  - route validity
-  - unit availability
-  - allowed signal plans
-  - state version
-  - hospital power dependencies
-  - authorised tool parameters
-- Executor that applies approved actions through the adapter, with browser execution acknowledgements.
-- A complete road-accident scenario, with visual updates driven by execution results.
+**Phase B** (done)
+- Traffic, Routing and Emergency agents.
+- Policy gate.
+- Operator approval.
+- Executor with acknowledgements.
+- The full road-accident response.
+- The hospital power-dependency check moves to Phase C with the Energy agent.
 
 **Phase C**
 - Energy, Knowledge (RDFLib ontology, local document retrieval) and Evaluator agents.

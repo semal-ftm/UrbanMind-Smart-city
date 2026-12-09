@@ -51,13 +51,13 @@ function endBillboardIntro(flyHome){
  if(billboard.phase==='off'||billboard.phase==='done')return;
  const wasLeaving=billboard.phase==='leave';billboard.phase='done';billboard.power=1;billboard.reveal=1;billboard.count=1;billboard.dirty=true;
  for(const [n,f] of billboard.listeners||[])removeEventListener(n,f,{capture:true});billboard.listeners=null;
- billboard.skipEl?.remove();billboard.skipEl=null;document.body.classList.remove('bb-intro');
+ billboard.skipEl?.remove();billboard.skipEl=null;document.body.classList.remove('bb-intro');introSound.release(wasLeaving?2.5:1.2);
  if(flyHome&&!wasLeaving&&billboard.opening){navigation.ease=cameraFlight(pose(),billboard.opening,1.5);navigation.ease.arc=0;}
 }
 function stepBillboardIntro(dt){
  const b=billboard;b.clock+=dt;
  if(b.phase==='arrive'){
-  if(b.flight.t>=1){b.phase='show';b.hold=0;}
+  if(b.flight.t>=1){b.phase='show';b.hold=0;introSound.arrive();}
   else if(navigation.ease!==b.flight)endBillboardIntro(false);
  }else if(b.phase==='show'){
   b.hold+=dt;const t=b.hold;
@@ -66,11 +66,100 @@ function stepBillboardIntro(dt){
   b.reveal=Math.min(1,Math.max(0,(t-.6)/1.5));
   b.count=Math.min(1,Math.max(0,(t-1.7)/1.6));
   // Pull back with the board still framed, then settle into the usual opening view.
-  if(t>5.2){b.phase='leave';b.leg=1;b.flight=cameraFlight(pose(),{target:[b.x,b.y,b.z],dist:150,pitch:.3,yaw:b.opening.yaw},2.4);b.flight.arc=0;navigation.ease=b.flight;}
+  if(t>5.2){b.phase='leave';b.leg=1;introSound.release(4.6);b.flight=cameraFlight(pose(),{target:[b.x,b.y,b.z],dist:150,pitch:.3,yaw:b.opening.yaw},2.4);b.flight.arc=0;navigation.ease=b.flight;}
  }else if(b.phase==='leave'){
   if(b.flight.t>=1&&b.leg===1){b.leg=2;b.flight=cameraFlight(pose(),b.opening,2.4);b.flight.arc=0;navigation.ease=b.flight;}
   else if(b.flight.t>=1||navigation.ease!==b.flight)endBillboardIntro(false);
  }
+}
+
+// The views the opening sequence passes through, so index.html can build and compile them before it starts.
+// Points along each leg are included too, so the tiles seen mid-flight are ready as well.
+function billboardIntroPoses(opening,start){
+ const along=(a,c,t)=>({target:a.target.map((v,i)=>v+(c.target[i]-v)*t),pitch:a.pitch+(c.pitch-a.pitch)*t,yaw:a.yaw+Math.atan2(Math.sin(c.yaw-a.yaw),Math.cos(c.yaw-a.yaw))*t,dist:Math.exp(Math.log(a.dist)*(1-t)+Math.log(c.dist)*t)});
+ const legs=[];
+ if(typeof footprints!=='undefined'&&billboardSite(opening)){
+  const b=billboard,from={...start,target:[start.target[0],b.y,start.target[2]]},board=billboardPose(),back={target:[b.x,b.y,b.z],dist:150,pitch:.3,yaw:opening.yaw};
+  legs.push([from,board,[.3,.55,.75,.9]],[board,back,[.5]],[back,opening,[.5]]);
+ }else legs.push([start,opening,[.35,.65,.85]]);
+ const out=[start];for(const [a,c,ts] of legs){for(const t of ts)out.push(along(a,c,t));out.push(c);}
+ return out;
+}
+
+// ---------- V39 intro sound ----------
+// An original synthesized pad that opens up as the camera descends, a soft bell when the board lights,
+// and a long fade as the camera pulls away. It needs the "Enter city" click: browsers block sound before one.
+const introSound={ctx:null,out:null,on:true,voices:[]};
+try{introSound.on=localStorage.getItem('urbanmind.introSound')!=='off';}catch{}
+// Built while the start screen is up (suspended until the click), so pressing "Enter city" does no heavy work.
+introSound.prepare=function(){
+ if(!this.on||this.ctx)return;const C=window.AudioContext||window.webkitAudioContext;if(!C)return;
+ try{this.ctx=new C();const c=this.ctx,n=c.createBuffer(1,c.sampleRate*2,c.sampleRate),d=n.getChannelData(0);for(let i=0;i<d.length;i++)d[i]=Math.random()*2-1;this.noise=n;}catch{this.ctx=null;}
+};
+introSound.start=function(seconds){
+ if(!this.on)return;
+ this.prepare();if(!this.ctx)return;try{this.ctx.resume?.();}catch{return;}
+ const c=this.ctx,t=c.currentTime+.05;
+ const out=c.createGain(),lp=c.createBiquadFilter(),comp=c.createDynamicsCompressor();
+ lp.type='lowpass';lp.Q.value=.7;lp.frequency.setValueAtTime(380,t);lp.frequency.exponentialRampToValueAtTime(2600,t+seconds);
+ out.gain.setValueAtTime(0,t);out.gain.linearRampToValueAtTime(.32,t+1.6);
+ out.connect(lp).connect(comp).connect(c.destination);this.out=out;this.lp=lp;
+ // A simple stereo echo gives the pad some air.
+ const delay=c.createDelay(1),fb=c.createGain(),wet=c.createGain();delay.delayTime.value=.36;fb.gain.value=.32;wet.gain.value=.25;
+ out.connect(delay);delay.connect(fb).connect(delay);delay.connect(wet).connect(lp);
+ // D major add9: two detuned oscillators per note, the top notes entering one after another.
+ [[146.83,0],[220,.2],[293.66,.5],[369.99,1.1],[440,1.7],[659.25,2.4]].forEach(([f,at],i)=>{
+  for(const det of [-4,4]){
+   const o=c.createOscillator(),g=c.createGain(),p=c.createStereoPanner();
+   o.type=i<2?'triangle':'sine';o.frequency.value=f;o.detune.value=det;p.pan.value=det<0?-.35:.35;
+   g.gain.setValueAtTime(0,t+at);g.gain.linearRampToValueAtTime(i<2?.11:.07,t+at+1.8);
+   o.connect(g).connect(p).connect(out);o.start(t+at);this.voices.push(o);
+  }
+ });
+ // A soft air swell that follows the descent.
+ const n=this.noise,src=c.createBufferSource(),bp=c.createBiquadFilter(),ng=c.createGain();src.buffer=n;src.loop=true;
+ bp.type='bandpass';bp.Q.value=.9;bp.frequency.setValueAtTime(300,t);bp.frequency.exponentialRampToValueAtTime(1400,t+seconds*.8);bp.frequency.exponentialRampToValueAtTime(500,t+seconds);
+ ng.gain.setValueAtTime(0,t);ng.gain.linearRampToValueAtTime(.05,t+seconds*.7);ng.gain.linearRampToValueAtTime(.012,t+seconds+.3);
+ src.connect(bp).connect(ng).connect(out);src.start(t);this.voices.push(src);
+};
+introSound.arrive=function(){
+ const c=this.ctx;if(!c||!this.out)return;const t=c.currentTime+.02;
+ // A gentle two-note bell as the board powers on.
+ for(const [f,at] of [[1174.66,0],[1760,.18],[2349.32,.36]]){
+  for(const [m,v] of [[1,.09],[2.76,.025]]){
+   const o=c.createOscillator(),g=c.createGain();o.type='sine';o.frequency.value=f*m;
+   g.gain.setValueAtTime(0,t+at);g.gain.linearRampToValueAtTime(v,t+at+.01);g.gain.exponentialRampToValueAtTime(.0001,t+at+2.4);
+   o.connect(g).connect(this.out);o.start(t+at);o.stop(t+at+2.5);
+  }
+ }
+};
+introSound.release=function(seconds){
+ const c=this.ctx;if(!c||!this.out)return;const t=c.currentTime,out=this.out,voices=this.voices;this.out=null;this.voices=[];
+ out.gain.cancelScheduledValues(t);out.gain.setValueAtTime(out.gain.value,t);out.gain.linearRampToValueAtTime(0,t+seconds);
+ setTimeout(()=>{for(const v of voices)try{v.stop();}catch{}out.disconnect();},seconds*1000+200);
+};
+
+// ---------- V39 start screen ----------
+// Shown while the Three.js view prepares the opening flight; "Enter city" starts it (and allows its sound).
+function introVeil(){
+ let el=document.getElementById('introVeil');if(el)return el;
+ el=document.createElement('div');el.id='introVeil';
+ el.innerHTML='<div class="iv-card"><div class="iv-title">UrbanMind · Lahore</div><div class="iv-sub">Preparing the city…</div>'+
+ '<div class="iv-bar"><i></i></div><button type="button" class="iv-go" disabled>Enter city</button>'+
+ '<label class="iv-snd"><input type="checkbox"> Intro sound</label><button type="button" class="iv-skip">Skip intro</button></div>';
+ const box=el.querySelector('.iv-snd input');box.checked=introSound.on;
+ box.onchange=()=>{introSound.on=box.checked;try{localStorage.setItem('urbanmind.introSound',box.checked?'on':'off');}catch{}};
+ document.body.appendChild(el);return el;
+}
+function introVeilProgress(f,text){
+ const el=document.getElementById('introVeil');if(!el)return;
+ el.querySelector('.iv-bar i').style.width=Math.round(Math.max(0,Math.min(1,f))*100)+'%';if(text)el.querySelector('.iv-sub').textContent=text;
+}
+function introVeilReady(go,skip){
+ const el=document.getElementById('introVeil');if(!el)return;
+ introVeilProgress(1,'City ready');introSound.prepare();const b=el.querySelector('.iv-go');b.disabled=false;b.focus();
+ const close=()=>{el.classList.add('gone');setTimeout(()=>el.remove(),700);};
+ b.onclick=()=>{close();go();};el.querySelector('.iv-skip').onclick=()=>{close();skip();};
 }
 
 // ---------- Board drawing ----------
@@ -162,6 +251,15 @@ function cityBillboard(T,scene){
  ':is(#labels,#panel,#activityPanel,#mapPanel,#navigator,#focusPanel){transition:opacity .8s}'+
  '#bbSkip{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);z-index:20;padding:8px 18px;border-radius:999px;border:1px solid rgba(255,255,255,.3);'+
  'background:rgba(10,24,22,.7);color:#e9f0ec;font:600 13px system-ui,sans-serif;letter-spacing:.04em;cursor:pointer;-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px)}'+
- '#bbSkip:hover{background:rgba(30,200,176,.35)}';
+ '#bbSkip:hover{background:rgba(30,200,176,.35)}'+
+ '#introVeil{position:fixed;inset:0;z-index:60;display:grid;place-items:center;background:radial-gradient(ellipse at center,rgba(6,20,22,.55),rgba(3,10,12,.82));transition:opacity .7s}'+
+ '#introVeil.gone{opacity:0;pointer-events:none}'+
+ '#introVeil .iv-card{display:grid;justify-items:center;gap:12px;padding:26px 34px;border-radius:18px;background:rgba(10,24,22,.6);border:1px solid rgba(120,230,210,.22);color:#e9f0ec;font:500 14px system-ui,sans-serif;-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}'+
+ '#introVeil .iv-title{font:700 22px system-ui,sans-serif;letter-spacing:.06em}#introVeil .iv-sub{opacity:.8}'+
+ '#introVeil .iv-bar{width:240px;height:4px;border-radius:4px;background:rgba(255,255,255,.12);overflow:hidden}#introVeil .iv-bar i{display:block;height:100%;width:0;background:#2dd4bf;transition:width .3s}'+
+ '#introVeil .iv-go{padding:10px 30px;border-radius:999px;border:0;background:#14b8a6;color:#04201c;font:700 15px system-ui,sans-serif;cursor:pointer}'+
+ '#introVeil .iv-go:disabled{opacity:.35;cursor:wait}#introVeil .iv-go:not(:disabled):hover{background:#2dd4bf}'+
+ '#introVeil .iv-snd{font-size:12px;opacity:.8;display:flex;gap:6px;align-items:center}'+
+ '#introVeil .iv-skip{background:none;border:0;color:#9fb8b2;font:500 12px system-ui,sans-serif;text-decoration:underline;cursor:pointer}';
  document.head?.appendChild(css);
 })();

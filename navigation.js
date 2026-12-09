@@ -1,5 +1,18 @@
 // Look up solid building footprints close to a route or an inspection ray.
-const navigation={drone:false,tour:false,speed:1,cells:new Map(),ease:null};
+const navigation={drone:false,tour:false,speed:1,cells:new Map(),ease:null,pad:new Set(),vel:{f:0,s:0,turn:0,tilt:0},zoom:null};
+// Movement intent from W/A/S/D, the arrow keys and the on-screen arrows. Q/E turn, R/F tilt, Shift moves faster.
+// In drone view Q/E keep their altitude role, handled in move().
+function navAxes(){
+ const k=typeof keys!=='undefined'?keys:new Set(),p=navigation.pad,has=x=>k.has(x);
+ return {f:(has('w')||has('arrowup')||p.has('fwd')?1:0)-(has('s')||has('arrowdown')||p.has('back')?1:0),
+  s:(has('d')||has('arrowright')||p.has('right')?1:0)-(has('a')||has('arrowleft')||p.has('left')?1:0),
+  turn:navigation.drone?0:(has('q')||p.has('turnL')?1:0)-(has('e')||p.has('turnR')?1:0),tilt:(has('r')?1:0)-(has('f')?1:0),boost:has('shift')?2.5:1};
+}
+function smoothZoom(factor,px=innerWidth/2,py=innerHeight/2){
+ if(cam.street)return zoomAt(factor,px,py);
+ navigation.ease=null;navigation.tour=false;
+ const z=navigation.zoom||(navigation.zoom={log:0});z.log=clamp(z.log+Math.log(factor),-3,3);z.px=px;z.py=py;
+}
 function indexBuildings(){
  for(const b of footprints){
   if(!b.h)continue;
@@ -52,17 +65,34 @@ function orbitBy(angle){
  navigation.ease={...cameraFlight(a,b,duration),arc:0};navigation.ease.b.yaw=a.yaw+angle;navigation.ease.spin=angle;
 }
 // A slow descent from above the city into the opening viewpoint (Three.js view only).
+// V39: the camera waits at the high start view until the Three.js view has built and compiled what the
+// flight will show (index.html prepareIntro), so the descent runs without shader-compile hitches.
 function introFlight(){
  if(cam.street||mapMode)return;
  const b=pose();Object.assign(cam,{dist:Math.min(4200,b.dist*7),pitch:Math.min(1.25,b.pitch+.45),yaw:b.yaw-1.05});
+ navigation.intro={opening:b,start:pose()};
+ // The board's site must be known before the Three.js view is built, which creates the board there.
+ if(typeof billboardSite==='function'&&typeof footprints!=='undefined')billboardSite(b);
+}
+function beginIntro(){
+ const held=navigation.intro;if(!held)return;navigation.intro=null;
+ Object.assign(cam,held.start,{target:held.start.target.slice()});
  // V36: when the rooftop billboard is available, the descent stops at it first (billboard.js).
- if(typeof startBillboardIntro==='function'&&startBillboardIntro(b))return;
- navigation.ease=cameraFlight(pose(),b,4.6);navigation.ease.arc=0;
+ if(typeof startBillboardIntro==='function'&&startBillboardIntro(held.opening))return;
+ navigation.ease=cameraFlight(pose(),held.opening,4.6);navigation.ease.arc=0;
+}
+// Without the Three.js view there is no intro: go straight to the opening view.
+function cancelIntro(){
+ const held=navigation.intro;if(!held)return;navigation.intro=null;
+ Object.assign(cam,held.opening,{target:held.opening.target.slice()});
+ document.getElementById('introVeil')?.remove();
 }
 function updateNavigation(dt){
  const n=navigation,flight=n.ease;
+ // Flights step on a lightly smoothed clock, so one slow frame does not make the camera lurch.
+ n.dt=n.dt?n.dt+(Math.min(dt,.1)-n.dt)*.25:Math.min(dt,.1);
  if(flight){
-  flight.t=Math.min(1,flight.t+dt/(flight.duration||.625));
+  flight.t=Math.min(1,flight.t+n.dt/(flight.duration||.625));
   const x=flight.t,t=x<.5?4*x*x*x:1-(-2*x+2)**3/2,a=flight.a,b=flight.b;
   cam.target=a.target.map((v,i)=>v+(b.target[i]-v)*t);cam.pitch=a.pitch+(b.pitch-a.pitch)*t;
   cam.yaw=a.yaw+(flight.spin??Math.atan2(Math.sin(b.yaw-a.yaw),Math.cos(b.yaw-a.yaw)))*t;
@@ -78,13 +108,24 @@ function updateNavigation(dt){
   n.turn.t=Math.min(1,n.turn.t+dt/n.turn.duration);const x=n.turn.t,e=x<.5?4*x*x*x:1-(-2*x+2)**3/2;
   cam.yaw=n.turn.from+n.turn.by*e;if(x===1||!cam.street)n.turn=null;
  }
- if(!mapMode&&typeof keys!=='undefined'&&keys.size&&!cam.street){
-  const has=k=>keys.has(k),turn=(has('q')||has('arrowleft')?1:0)-(has('e')||has('arrowright')?1:0),tilt=(has('arrowup')||has('r')?1:0)-(has('arrowdown')||has('f')?1:0);
-  const fwd=(has('w')?1:0)-(has('s')?1:0),side=(has('d')?1:0)-(has('a')?1:0);
-  if(turn||tilt||fwd||side){n.ease=null;n.inertia=null;n.tour=false;
-   cam.yaw+=turn*dt*1.5;cam.pitch=clamp(cam.pitch+tilt*dt*.8,.06,1.52);
-   if(fwd||side){const pace=dt*Math.max(40,cam.dist*.9),sy=Math.sin(cam.yaw),cy=Math.cos(cam.yaw);focusAt(cam.target[0]-(sy*fwd-cy*side)*pace,cam.target[2]-(cy*fwd+sy*side)*pace);}
-  }
+ // V39: keys and the on-screen arrows feed one damped velocity, so moves ease in and glide to a stop.
+ const ax=n.intro||mapMode?{f:0,s:0,turn:0,tilt:0,boost:1}:navAxes(),v=n.vel;
+ const blend=(cur,goal)=>cur+(goal-cur)*(1-Math.exp(-dt*(goal?7:5))),len=Math.max(1,Math.hypot(ax.f,ax.s));
+ v.f=blend(v.f,ax.f/len*ax.boost);v.s=blend(v.s,ax.s/len*ax.boost);v.turn=blend(v.turn,ax.turn);v.tilt=blend(v.tilt,ax.tilt);
+ for(const key in v)if(Math.abs(v[key])<.003)v[key]=0;
+ if(ax.f||ax.s||ax.turn||ax.tilt){n.ease=null;n.inertia=null;n.tour=false;n.zoom=null;}
+ if(!mapMode&&!cam.street&&(v.f||v.s||v.turn||v.tilt)){
+  // Forward is the way the camera looks, kept level with the ground.
+  cam.yaw+=v.turn*dt*1.5;cam.pitch=clamp(cam.pitch+v.tilt*dt*.8,.06,1.52);
+  if(v.f||v.s){const pace=dt*Math.max(40,cam.dist*.9)*n.speed,sy=Math.sin(cam.yaw),cy=Math.cos(cam.yaw);focusAt(cam.target[0]-(sy*v.f-cy*v.s)*pace,cam.target[2]-(cy*v.f+sy*v.s)*pace);}
+ }
+ if(!mapMode&&cam.street&&(v.turn||v.tilt)){
+  if(!n.drone)cam.yaw-=v.turn*dt*1.5;cam.pitch=clamp(cam.pitch+v.tilt*dt*.8,-1.1,1.1);
+ }
+ // Wheel and +/− zoom glide over a few frames towards the requested level.
+ if(n.zoom){
+  if(cam.street)n.zoom=null;
+  else{const k=1-Math.exp(-dt*13),step=n.zoom.log*k;zoomAt(Math.exp(step),n.zoom.px,n.zoom.py);n.zoom.log-=step;if(Math.abs(n.zoom.log)<.002)n.zoom=null;}
  }
  // The orbit tour eases in instead of starting abruptly. It stops at once so it never fights a drag.
  n.spin=n.tour&&!mapMode&&!cam.street?(n.spin||0)+(1-(n.spin||0))*Math.min(1,dt*1.2):0;
@@ -127,11 +168,39 @@ function installNavigation(){
  };
  el('cinema').onclick=()=>{if(mapMode||cam.street)setExplorer(false);navigation.ease=null;navigation.drone=false;navigation.tour=!navigation.tour;};
  el('compass').onclick=()=>{navigation.tour=false;navigation.ease=null;cam.yaw=cam.street?Math.PI:0;};
- el('travelSpeed').oninput=e=>navigation.speed=+e.target.value;
+ el('travelSpeed').oninput=e=>{navigation.speed=+e.target.value;const p=el('padSpeed');if(p)p.value=e.target.value;};
+ installMovePad();
  el('orbitLeft').onclick=()=>orbitBy(Math.PI/4);el('orbitRight').onclick=()=>orbitBy(-Math.PI/4);el('orbitBack').onclick=()=>orbitBy(Math.PI);
  window.addEventListener('keydown',e=>{if(e.target.tagName!=='INPUT'&&!e.repeat&&e.key.toLowerCase()==='b')orbitBy(Math.PI);});
  for(const surface of [canvas,planCanvas]){
   surface.addEventListener('pointerdown',e=>{navigation.ease=null;navigation.tour=false;if(el('inspect').checked)inspectAt(e.clientX,e.clientY);});
   surface.addEventListener('wheel',()=>{navigation.ease=null;navigation.tour=false;});
  }
+}
+
+// V39 on-screen arrows: hold to move forward, back and sideways along the view; the slider sets camera speed.
+function installMovePad(){
+ if(document.getElementById('movePad'))return;
+ const pad=document.createElement('div');pad.id='movePad';pad.setAttribute('role','group');pad.setAttribute('aria-label','Move camera');
+ const b=(dir,label,txt)=>'<button type="button" data-dir="'+dir+'" aria-label="'+label+'" title="'+label+'">'+txt+'</button>';
+ pad.innerHTML='<div class="mp-grid">'+b('turnL','Turn left (Q)','↺')+b('fwd','Forward (W or ↑)','▲')+b('turnR','Turn right (E)','↻')+
+  b('left','Left (A or ←)','◀')+b('back','Back (S or ↓)','▼')+b('right','Right (D or →)','▶')+'</div>'+
+  '<label class="mp-speed" title="Camera speed">Speed <input id="padSpeed" type="range" min=".5" max="5" step=".5" value="'+navigation.speed+'"></label>';
+ document.body.appendChild(pad);
+ for(const btn of pad.querySelectorAll('button')){
+  const dir=btn.dataset.dir,on=e=>{e.preventDefault();btn.setPointerCapture?.(e.pointerId);navigation.pad.add(dir);btn.classList.add('on');},
+   off=()=>{navigation.pad.delete(dir);btn.classList.remove('on');};
+  btn.addEventListener('pointerdown',on);for(const n of ['pointerup','pointercancel','lostpointercapture'])btn.addEventListener(n,off);
+  btn.addEventListener('contextmenu',e=>e.preventDefault());
+ }
+ addEventListener('blur',()=>{navigation.pad.clear();for(const x of pad.querySelectorAll('.on'))x.classList.remove('on');});
+ const speed=pad.querySelector('#padSpeed');speed.oninput=()=>{navigation.speed=+speed.value;const t=document.getElementById('travelSpeed');if(t)t.value=speed.value;};
+ const css=document.createElement('style');
+ css.textContent='#movePad{position:absolute;left:282px;bottom:60px;z-index:3;display:grid;gap:6px;justify-items:center;padding:8px;border-radius:12px;background:#142923e8;border:1px solid #879c8d;user-select:none;-webkit-user-select:none;touch-action:none}'+
+ '#movePad .mp-grid{display:grid;grid-template-columns:repeat(3,34px);gap:4px}'+
+ '#movePad button{width:34px;height:30px;padding:0;border:1px solid #5d7465;border-radius:8px;background:#1d3a31;color:#e8f2ea;font-size:14px;line-height:1;cursor:pointer;touch-action:none}'+
+ '#movePad button:hover{background:#2b5144}#movePad button.on{background:#cee6cf;color:#173525}'+
+ '#movePad .mp-speed{display:flex;align-items:center;gap:6px;font-size:11px;color:#cfdcd2}#movePad .mp-speed input{width:70px}'+
+ '@media (max-width:900px){#movePad{left:17px}}body.bb-intro #movePad,.plan-mode #movePad{opacity:0;pointer-events:none}#movePad{transition:opacity .6s}';
+ document.head.appendChild(css);
 }

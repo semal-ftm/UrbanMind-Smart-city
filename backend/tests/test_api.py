@@ -25,7 +25,7 @@ def test_health_and_agents(app):
         assert health["status"] == "ok" and health["city_loaded"] is False and health["llm"]["available"] is False
         agents = client.get("/api/agents").json()
         assert len(agents) == 8
-        assert {a["name"] for a in agents if a["implemented"]} == {"vision", "coordinator"}
+        assert {a["name"] for a in agents if a["implemented"]} == {"vision", "coordinator", "traffic", "routing", "emergency"}
         assert all(a["status"] == "unavailable" for a in agents if not a["implemented"])
 
 
@@ -54,12 +54,17 @@ def test_websocket_flow(app):
             assert inc["id"] == "INC-0001" and inc["location"]["road_id"] == 4
             assert created["data"]["detection"]["simulated"] is True
             assert created["data"]["detection"]["telemetry"]["vehicles"] == 6
-            done, seen = until(ws, lambda m: m["type"] == "incident.updated" and m["data"]["incident"]["status"] == "awaiting_specialists")
+            # No emergency units in this telemetry: the Traffic Agent still proposes closing the blocked road
+            # (a detour exists in the grid), so the incident waits for operator approval.
+            done, seen = until(ws, lambda m: m["type"] == "incident.updated" and m["data"]["incident"]["status"] == "awaiting_approval")
+            proposed = [m["data"]["action"] for m in seen if m["type"] == "action.proposed"]
+            assert [a["type"] for a in proposed] == ["close_road"] and proposed[0]["params"]["road"] == 4
             final = done["data"]["incident"]
             assert final["required_agents"] == ["traffic", "routing", "emergency", "knowledge"]
             assert final["summary_source"] == "template"
             statuses = {(m["data"]["name"], m["data"]["status"]) for m in seen if m["type"] == "agent.status"}
-            assert ("coordinator", "completed") in statuses and ("traffic", "unavailable") in statuses
+            assert ("coordinator", "completed") in statuses and ("traffic", "completed") in statuses
+            assert ("knowledge", "unavailable") in statuses
             assert ("energy", "unavailable") not in statuses  # not needed for a road accident
 
             # The same accident again is suppressed as a duplicate.

@@ -4,6 +4,40 @@
 
 Extract the whole ZIP. With Node.js installed, double-click **START-WINDOWS.bat** on Windows. On macOS or Linux run `node server.mjs` and open http://127.0.0.1:8080. The renderer and its MIT license are included. The authored city works offline. Optional live map import needs internet. For the offline compatibility view, open **index.html**.
 
+## V39 smooth start and camera controls
+
+**Start screen.** While the 3D view loads, a **Preparing the city…** screen builds the parts of the city the opening flight will show. It also compiles their shaders in the background, so the descent to the LED billboard no longer stutters. When it reads **City ready**, press **Enter city** to start the intro, or **Skip intro** to go straight to the usual view.
+
+**Intro sound.** A soft synthesized pad opens up as the camera descends, a gentle bell rings when the billboard lights, and the sound fades as the camera pulls back. Untick **Intro sound** on the start screen to turn it off. The setting is remembered. Browsers only allow sound after a click, which is why the intro waits for **Enter city**.
+
+**Moving the camera.**
+
+| Input | Action |
+|---|---|
+| **W / S** or **↑ / ↓** | Move forward or back in the direction you are looking |
+| **A / D** or **← / →** | Move left or right |
+| **Q / E** | Turn left or right (up and down in drone view) |
+| **R / F** | Tilt up or down |
+| **Shift** | Move faster |
+| Mouse drag | Rotate (it keeps gliding briefly after you let go) |
+| Right-drag or Shift-drag | Pan |
+| Wheel, **+ / −** | Zoom, eased over a few frames |
+
+The on-screen arrow pad, next to the left panel, does the same as the keys: hold an arrow to move. **Speed** on the pad and **Camera speed** in the panel are the same setting. Movement eases in and glides to a stop instead of starting and stopping abruptly.
+
+**Performance.** New city tiles are built within a few milliseconds per frame, and the shadow map is redrawn a few times a second rather than every frame while tiles stream in. Parsed colours are cached. The look of the city is unchanged.
+
+## V38 agent response (Phase B)
+
+Phase B adds the Emergency, Routing and Traffic agents. Agents **only propose** actions. Every proposal passes the backend's rule-based policy gate, and then waits for the operator's **Approve** or **Reject** in the AI Agent Monitor. Approved actions are applied to the browser simulation by **response.js**:
+
+- the dispatched ambulance or police car turns on its lights and siren, and drives the Routing Agent's route, which is drawn on the road;
+- signal junctions on the route turn green for the unit as it approaches;
+- the accident road is closed to new traffic, with barriers at both ends;
+- the unit reports when it arrives, and the incident becomes **on scene**.
+
+**Close** on the incident releases everything. The header toggle **Approval: operator / automatic** lets actions that pass the rules run without asking, for demos. See **backend/README.md**.
+
 ## V37 AI agent backend (Phase A)
 
 The **AI Agents** header button opens the AI Agent Monitor (**agents.js**), which connects to the Python backend in **backend/**. Start the backend with **backend/START-BACKEND.bat**, next to the usual START-WINDOWS.bat. Choose a scenario, pick a real building, road or power zone on the map (or from the list), and trigger a *simulated* incident. A red incident marker appears and the camera flies to it.

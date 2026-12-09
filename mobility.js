@@ -23,7 +23,9 @@ function available(r,side,lane,pos,own,gap){
  return !(movement.lanes.get(laneKey(r,side,lane))||[]).some(o=>o!==own&&!o.stored&&o.lane===lane&&o.road===r&&o.sign===side&&Math.abs(o.t*r.len-pos)<gap+bodyLengths[o.kind]/2);
 }
 function pickTurn(v){
- const r=v.road,k=v.sign===1?r.b:r.a,opts=(nodes.get(k)||[]).filter(e=>e.r!==r&&(!marketWorks.closed||e.r!==marketWorks.road)&&e.r.w>=8&&(e.r.kind!=='parkingBay'||(!e.r.parkedBy&&v.kind==='car')));
+ // An emergency unit on an approved mission follows its route (response.js).
+ if(v.mission&&typeof missionTurn==='function'){const m=missionTurn(v);if(m)return m;}
+ const r=v.road,k=v.sign===1?r.b:r.a,opts=(nodes.get(k)||[]).filter(e=>e.r!==r&&(!marketWorks.closed||e.r!==marketWorks.road)&&!(typeof responseClosed==='function'&&responseClosed(e.r,v))&&e.r.w>=8&&(e.r.kind!=='parkingBay'||(!e.r.parkedBy&&v.kind==='car')));
  if(!opts.length){
   if((marketWorks.closed&&r===marketWorks.road)||r.oneWay)return null;
   return {r,s:-v.sign};
@@ -69,6 +71,7 @@ function trafficStep(dt){
   const t=side===1?v.t:1-v.t,dx=(r.x2-r.x1)*side/r.len,dz=(r.z2-r.z1)*side/r.len;
   const x=r.x1+(r.x2-r.x1)*t,z=r.z1+(r.z2-r.z1)*t;
   let goal=v.speed*(env.weather==='rain'?.75:env.weather==='fog'?.65:1)*(r.major?1:.79);
+  if(v.mission&&!v.mission.arrived)goal=Math.max(goal,13)*1.3;   // lights and siren
   const limit=bodyLengths[v.kind]/2+1.2,follow=shownLengths[v.kind]/2+1.2;
   const lead=(movement.lanes.get(laneKey(r,side,v.lane))||[]).reduce((a,b)=>b!==v&&!b.stored&&b.lane===v.lane&&b.road===r&&b.sign===side&&b.t>v.t&&(!a||b.t<a.t)?b:a,null);
   if(lead){

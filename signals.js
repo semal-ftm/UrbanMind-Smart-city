@@ -81,6 +81,8 @@ function drawSignals(){
  }
 }
 function signalGap(v,dt){
+ // Units on an emergency mission proceed through red (signal priority clears the cross traffic for them).
+ if(v.mission&&!v.mission.arrived)return Infinity;
  const entries=approachesByRoad.get(v.road.index*2+Number(v.sign===1));
  let gap=Infinity;
  for(const e of entries||[]){

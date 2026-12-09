@@ -1,4 +1,4 @@
-"""FastAPI application: REST API + WebSocket for the UrbanMind-X agent backend (Phase A).
+"""FastAPI application: REST API + WebSocket for the UrbanMind-X agent backend (Phase B).
 
 Run from the backend folder:  python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 """
@@ -16,21 +16,26 @@ from pydantic import ValidationError
 
 from .adapters.threejs import ThreeJsAdapter
 from .agents.coordinator import CoordinatorAgent
+from .agents.emergency import EmergencyAgent
 from .agents.registry import SPECS
+from .agents.routing import RoutingAgent
+from .agents.traffic import TrafficAgent
 from .agents.vision import VisionAgent
 from .bus import EventBus
 from .config import Settings, load_settings
 from .db import Database
+from .executor import Executor
 from .incidents import IncidentService
 from .llm import LLMProvider
 from .memory import KINDS, MemoryHub
 from .models import CityStatic, IncidentRequest, Telemetry
+from .policy import RULES as POLICY_RULES
 from .runtime import AgentRuntime
 from .state import CityState, UnknownTarget
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("urbanmind")
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 
 
 class Services:
@@ -44,14 +49,29 @@ class Services:
         self.adapter = ThreeJsAdapter()
         self.llm = LLMProvider(settings)
         self.vision = VisionAgent(self.state, self.memory.for_agent("vision"))
-        self.coordinator = CoordinatorAgent(self.state, self.runtime, self.memory.for_agent("coordinator"), self.llm)
+        self.routing = RoutingAgent(self.state, self.memory.for_agent("routing"))
+        self.emergency = EmergencyAgent(self.state, self.runtime, self.memory.for_agent("emergency"), self.routing)
+        self.traffic = TrafficAgent(self.state, self.runtime, self.memory.for_agent("traffic"), self.routing)
+        self.coordinator = CoordinatorAgent(self.state, self.runtime, self.memory.for_agent("coordinator"), self.llm,
+                                            team={"emergency": self.emergency, "routing": self.routing, "traffic": self.traffic})
         self.memory.read_working = self.coordinator.read_working
         self.incidents = IncidentService(self.state, self.bus, self.db, self.runtime, self.vision, self.coordinator)
+        self.executor = Executor(self.bus, self.runtime, self.adapter, self.routing, self.emergency,
+                                 incident=lambda i: self.incidents.incidents.get(i), on_incident_change=self.incidents.publish)
+        self.incidents.executor = self.executor
+        self.tasks: set[asyncio.Task] = set()
+
+    def spawn(self, coro) -> None:
+        task = asyncio.create_task(coro)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
 
     def hello(self) -> dict[str, Any]:
         return {"protocol": PROTOCOL_VERSION, "agents": [a.model_dump() for a in self.runtime.agents.values()],
                 "state": self.state.summary(), "adapter": self.adapter.describe(), "llm": self.llm.describe(),
                 "incidents": [i.model_dump() for i in self.incidents.incidents.values()],
+                "actions": [a.model_dump() for a in self.executor.actions.values()],
+                "approval_mode": self.executor.approval_mode,
                 "recent": list(self.bus.recent)[-120:]}
 
 
@@ -68,7 +88,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         await app.state.svc.incidents.drain()
         app.state.svc.db.close()
 
-    app = FastAPI(title="UrbanMind-X agent backend", version="0.1.0-phaseA", lifespan=lifespan)
+    app = FastAPI(title="UrbanMind-X agent backend", version="0.2.0-phaseB", lifespan=lifespan)
     app.add_middleware(CORSMiddleware, allow_origins=list(settings.allowed_origins), allow_methods=["GET", "POST"],
                        allow_headers=["Content-Type"])
 
@@ -79,7 +99,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     @app.get("/api/health")
     async def health():
         s = svc()
-        return {"status": "ok", "phase": "A", "llm": s.llm.describe(), "city_loaded": s.state.loaded,
+        return {"status": "ok", "phase": "B", "approval_mode": s.executor.approval_mode, "llm": s.llm.describe(), "city_loaded": s.state.loaded,
                 "state_version": s.state.version, "clients": len(s.bus.clients)}
 
     @app.get("/api/agents")
@@ -126,6 +146,24 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             raise HTTPException(404, "Unknown incident")
         return inc.model_dump()
 
+    @app.get("/api/actions")
+    async def actions(incident_id: Optional[str] = None):
+        s = svc()
+        return [a.model_dump() for a in s.executor.actions.values() if not incident_id or a.incident_id == incident_id]
+
+    @app.post("/api/incidents/{incident_id}/actions/{decision}")
+    async def decide(incident_id: str, decision: str, action_ids: Optional[list[str]] = None):
+        if decision not in ("approve", "reject"):
+            raise HTTPException(404, "Unknown decision")
+        s = svc()
+        if incident_id not in s.incidents.incidents:
+            raise HTTPException(404, "Unknown incident")
+        return await s.executor.decide(incident_id, action_ids, decision)
+
+    @app.get("/api/policy")
+    async def policy():
+        return {"rules": POLICY_RULES, "approval_mode": svc().executor.approval_mode}
+
     @app.get("/api/memory/{agent}")
     async def memory(agent: str, incident_id: Optional[str] = None):
         if agent not in SPECS:
@@ -152,6 +190,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             pass
         finally:
             s.bus.clients.discard(ws)
+            s.adapter.drop_client(ws)
             s.adapter.connected_clients = len(s.bus.clients)
 
     return app
@@ -171,6 +210,7 @@ async def _handle(s: Services, ws: WebSocket, raw: str) -> None:
     try:
         if kind == "city.static":
             summary = s.state.load_static(CityStatic.model_validate(data))
+            s.adapter.set_sim_client(ws)  # this tab runs the simulation that approved actions are applied to
             s.memory.for_agent("coordinator").set_fact("city_summary", {k: summary[k] for k in
                                                        ("roads", "intersections", "junctions", "facilities", "power_zones", "buildings")})
             s.memory.for_agent("coordinator").set_fact("facilities", [f.model_dump() for f in s.state.facilities.values()])
@@ -185,8 +225,31 @@ async def _handle(s: Services, ws: WebSocket, raw: str) -> None:
             result = await s.incidents.report(IncidentRequest.model_validate(data))
             await _reply(ws, "incident.result", result, ref)
         elif kind == "incident.close":
-            inc = await s.incidents.close(str(data.get("id")))
-            await _reply(ws, "incident.closed", {"id": data.get("id"), "found": inc is not None}, ref)
+            # In the background: releasing units waits for acknowledgements that arrive on this same socket.
+            async def close_and_reply(incident_id=str(data.get("id"))):
+                inc = await s.incidents.close(incident_id)
+                await _reply(ws, "incident.closed", {"id": incident_id, "found": inc is not None}, ref)
+            s.spawn(close_and_reply())
+        elif kind == "action.ack":
+            if not s.adapter.acknowledge(data):
+                s.spawn(s.executor.late_ack(data))  # arrived after the timeout: reconcile, do not hide it
+        elif kind == "unit.event":
+            s.spawn(s.executor.unit_event(data))
+        elif kind == "action.decide":
+            # Runs in the background: execution waits for acknowledgements that arrive on this same socket.
+            decision = data.get("decision")
+            if decision not in ("approve", "reject") or str(data.get("incident_id")) not in s.incidents.incidents:
+                await _reply(ws, "error", {"message": "Invalid decision", "for": kind}, ref)
+                return
+            ids = [str(i) for i in data.get("action_ids") or []] or None
+            s.spawn(s.executor.decide(str(data["incident_id"]), ids, decision, by="operator"))
+        elif kind == "approval.mode":
+            mode = data.get("mode")
+            if mode not in ("operator", "auto"):
+                await _reply(ws, "error", {"message": "Invalid approval mode", "for": kind}, ref)
+                return
+            s.executor.approval_mode = mode
+            await s.bus.publish("approval.mode", {"mode": mode})
         elif kind == "ping":
             await _reply(ws, "pong", {"version": s.state.version}, ref)
         else:
