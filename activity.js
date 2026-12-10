@@ -4,9 +4,9 @@
 // road closures and queues). They are kept apart from the 40-vehicle research fleet: getFleet() is unchanged.
 // Everything here is off in the ?preview regression harness so research fingerprints stay identical.
 const ACTIVITY_ON=!(typeof location!=='undefined'&&/[?&]preview\b/.test(location.search||''));
-const activity={traffic:true,pedestrians:true,mode:'medium',trafficTarget:160,pedTarget:80,list:[],all:null,walkers:[],
+const activity={traffic:true,pedestrians:true,mode:'medium',trafficTarget:460,pedTarget:380,list:[],all:null,walkers:[],
  stops:[],stopsByRoad:new Map(),crossings:new Map(),zebras:[],seed:4211,serial:0,clock:0,frame:0,lastAdjust:0,streets:[],walkways:[]};
-const trafficModes={low:80,medium:160,high:230,rush:300};
+const trafficModes={low:380,medium:460,high:530,rush:600};
 function arand(){let t=activity.seed=(activity.seed+0x6D2B79F5)>>>0;t=Math.imul(t^t>>>15,t|1);t^=t+Math.imul(t^t>>>7,t|61);return ((t^t>>>14)>>>0)/4294967296;}
 const apick=list=>list[Math.floor(arand()*list.length)];
 
@@ -296,7 +296,7 @@ function installActivity(){
  if(!ACTIVITY_ON||typeof roads==='undefined'||!roads.length)return;
  if(typeof isOSM!=='undefined'&&isOSM)return;
  planStops();planCrossings();buildWalkways();
- if(env.quality==='low'){activity.trafficTarget=100;activity.pedTarget=50;}
+ if(env.quality==='low'){activity.trafficTarget=400;activity.pedTarget=350;}
  activity.ready=true;
  // Most vehicles start around the opening view so the streets in front of the camera are busy.
  {const f=cam.street?eye:cam.target,nearCount=Math.round(activity.trafficTarget*.6);spawnAmbient(nearCount,[f[0],f[2],0,700,false]);spawnAmbient(activity.trafficTarget-activity.list.length,null);}
@@ -308,7 +308,7 @@ function installActivity(){
   state:()=>({traffic:activity.traffic,pedestrians:activity.pedestrians,mode:activity.mode,trafficTarget:activity.trafficTarget,pedTarget:activity.pedTarget,vehicles:activity.list.length,people:walkerCount(),busStops:activity.stops.map(({road,...s})=>({...s,road:road.index}))}),
   vehicles:()=>activity.list.map(v=>({id:v.id,kind:v.kind,model:v.model,road:v.road.index,direction:v.sign,progress:v.t,speed:v.velocity})),
   pedestrians:()=>activity.walkers.map(p=>{const [x,z]=walkerPoint(p);return {id:p.id,x,z,state:p.state,members:p.members};}),
-  setTraffic:n=>{activity.trafficTarget=Math.max(0,Math.min(400,n|0));syncPanel();},setPedestrians:n=>{activity.pedTarget=Math.max(0,Math.min(200,n|0));syncPanel();},setMode:setTrafficMode
+  setTraffic:n=>{activity.trafficTarget=Math.max(0,Math.min(800,n|0));syncPanel();},setPedestrians:n=>{activity.pedTarget=Math.max(0,Math.min(600,n|0));syncPanel();},setMode:setTrafficMode
  };
 }
 function buildPanel(){
@@ -329,8 +329,8 @@ function buildPanel(){
  const p=document.createElement('section');p.id='activityPanel';p.setAttribute('aria-label','City activity');
  p.innerHTML='<h3>City activity</h3><div class="ap-stats"><div class="ap-stat">'+svg('car')+'<div><b id="apVehicles">0</b><small>vehicles</small></div></div><div class="ap-stat">'+svg('walk')+'<div><b id="apPeople">0</b><small>pedestrians</small></div></div></div>'+
  '<div class="ap-sub">Traffic</div><div class="ap-seg" id="apMode">'+Object.keys(trafficModes).map(m=>'<button data-mode="'+m+'">'+(m==='rush'?'Rush hour':m[0].toUpperCase()+m.slice(1))+'</button>').join('')+'</div>'+
- '<label class="ap-row">Ambient vehicles <output id="apTrafficOut"></output><input id="apTraffic" type="range" min="0" max="320" step="10"></label>'+
- '<label class="ap-row">Pedestrians <output id="apPedOut"></output><input id="apPed" type="range" min="0" max="160" step="5"></label>'+
+ '<label class="ap-row">Ambient vehicles <output id="apTrafficOut"></output><input id="apTraffic" type="range" min="0" max="700" step="10"></label>'+
+ '<label class="ap-row">Pedestrians <output id="apPedOut"></output><input id="apPed" type="range" min="0" max="500" step="5"></label>'+
  '<label class="ap-row">Simulation speed <output id="apSpeedOut"></output><input id="apSpeed" type="range" min="0.25" max="4" step="0.25"></label>'+
  '<button class="ap-pause" id="apPause"></button>'+
  '<div class="ap-toggles"><label><input type="checkbox" id="apShowTraffic">Traffic</label><label><input type="checkbox" id="apShowPeople">People</label><label><input type="checkbox" id="apShowMarkers">Markers</label></div>'+

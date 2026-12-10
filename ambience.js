@@ -34,8 +34,8 @@ function cityAmbience(T,scene,renderer,camera){
  // 1. Sun glare, moon and stars. Sprites sit inside the far plane and are occluded by the city.
  const sunMat=own(new T.SpriteMaterial({map:radial(256,[[0,'rgba(255,255,255,1)'],[.06,'rgba(255,252,240,1)'],[.09,'rgba(255,236,200,.75)'],[.2,'rgba(255,214,165,.24)'],[.48,'rgba(255,198,150,.06)'],[1,'rgba(255,190,140,0)']]),transparent:true,depthWrite:false,fog:false,blending:T.AdditiveBlending}));
  const sunSprite=new T.Sprite(sunMat);sunSprite.scale.setScalar(1500);root.add(sunSprite);
- const moonMat=own(new T.SpriteMaterial({map:radial(128,[[0,'rgba(250,250,255,1)'],[.13,'rgba(236,240,255,1)'],[.17,'rgba(205,218,255,.28)'],[.45,'rgba(160,180,230,.05)'],[1,'rgba(150,170,220,0)']]),transparent:true,depthWrite:false,fog:false,blending:T.AdditiveBlending}));
- const moonSprite=new T.Sprite(moonMat);moonSprite.scale.setScalar(620);root.add(moonSprite);
+ const moonMat=own(new T.SpriteMaterial({map:radial(256,[[0,'rgba(255,253,244,1)'],[.085,'rgba(244,243,236,1)'],[.1,'rgba(214,224,255,.55)'],[.2,'rgba(180,200,245,.2)'],[.5,'rgba(150,175,235,.06)'],[1,'rgba(140,165,225,0)']]),transparent:true,depthWrite:false,fog:false,blending:T.AdditiveBlending}));
+ const moonSprite=new T.Sprite(moonMat);moonSprite.scale.setScalar(1500);root.add(moonSprite);
  const starPositions=[],starColors=[];
  for(let i=0;i<1400;i++){const a=hash(i,1)*Math.PI*2,y=.05+.95*hash(i,2),r=Math.sqrt(1-y*y),k=.35+.65*hash(i,3)**3;starPositions.push(Math.cos(a)*r*7600,y*7600,Math.sin(a)*r*7600);starColors.push(k,k*.97,k*(.9+.1*hash(i,4)));}
  const starGeometry=own(new T.BufferGeometry());starGeometry.setAttribute('position',new T.Float32BufferAttribute(starPositions,3));starGeometry.setAttribute('color',new T.Float32BufferAttribute(starColors,3));

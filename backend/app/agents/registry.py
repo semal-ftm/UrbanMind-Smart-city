@@ -30,9 +30,10 @@ SPECS: dict[str, AgentSpec] = {s.name: s for s in [
               "Every observation; every telemetry update (baseline learning).",
               ("resolve_target", "road_telemetry", "active_incident_index")),
     AgentSpec("coordinator", "Coordinator Agent", "orchestration", "Deliberative, hierarchical", "A", True,
-              "Keeps the shared incident state, decides which specialists to activate, collects and reconciles proposals.",
-              ("detections", "specialist proposals"), ("delegations", "candidate plan", "summary"),
-              "Every new incident.", ("activation_rules", "city_context", "resolve_conflicts", "llm.explain")),
+              "Keeps the shared incident state, decides which specialists to activate, collects and reconciles proposals, "
+              "and (Phase D) tests up to 3 candidate plans in the shadow simulator before choosing one (RCCA).",
+              ("detections", "specialist proposals"), ("delegations", "tested candidate plans", "chosen plan", "summary"),
+              "Every new incident.", ("activation_rules", "city_context", "resolve_conflicts", "rcca.candidates", "shadow.rollout", "llm.explain")),
     AgentSpec("traffic", "Traffic Agent", "traffic", "Utility-based", "B", True,
               "Reads counts, densities, queues and signal states; proposes signal phases with delay and priority utility.",
               ("telemetry", "signal states"), ("signal-priority proposals", "road-closure proposals"), "Incidents on or near roads and junctions.",

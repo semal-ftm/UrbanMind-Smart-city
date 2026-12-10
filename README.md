@@ -27,6 +27,78 @@ The on-screen arrow pad, next to the left panel, does the same as the keys: hold
 
 **Performance.** New city tiles are built within a few milliseconds per frame, and the shadow map is redrawn a few times a second rather than every frame while tiles stream in. Parsed colours are cached. The look of the city is unchanged.
 
+## V43 night mode button and safer traffic signals
+
+- **Night mode:** the bottom toolbar has a **🌙 Night** button. It switches the city to night, and the same button (now **☀ Day**) switches back. The Sunlight list and City time slider still give finer control.
+- **Signals glow at night:** the red, amber or green lamp that is on now glows, so signals are easy to read in the dark.
+- **No leg without a signal:** a junction leg that is slightly skewed or comes in at an angle now gets its own signal head, so no traffic enters a signalised junction unchecked.
+- **A real night sky:** the sky follows the time of day again. Before, three.js kept the first daytime sky it converted, so nights showed a pale band. Nights are now deep blue with stars, a larger moon with a soft glow, and a cool moonlight.
+- **City lights:** glass towers show separate lit windows with frames, in warm, neutral and cool light and at different brightness. Fewer windows are lit after midnight. Ordinary buildings get small warm windows. Street lamps cast warm pools of light on the road, and headlights, tail lights and signal lamps glow. All of these switch off inside a power cut.
+- **Story on the side:** the "How the agents solved it" caption now sits on the left side instead of the middle of the screen, so you can watch the units move. The City Explorer panel hides while a story plays.
+- **Simpler header:** the Compatibility mode button is hidden.
+- **Easier map picking:** clicks are forgiving at any zoom, and dragging the map shows a hint instead of silently doing nothing.
+- **Clear the junction first:** when a signal turns green, vehicles wait while cross traffic is still inside the junction, for up to 12 seconds. Vehicles from the two directions no longer cross the junction at the same time.
+
+## V42 plans are tested first (Phase D)
+
+**Plan check.** Before the agents ask you to approve anything, the Coordinator tries up to **3 plans** in a copy of the city (the *shadow* city) and picks the one with the best result and the lowest risk. Your city is never changed by these tries. The plans are:
+- **Agents' plan:** everything the agents suggested.
+- **One change:** for example power from a different area, keeping the road open, or no green-light holds.
+- **Safe minimum:** only the essentials (send vehicles, hospital generators, required power cuts).
+
+Each plan runs 5 times with the same random starts. The score adds up how late help arrives, the extra traffic delay, the time without power, the risk of a new problem somewhere else (for example an overloaded substation that trips), and the number of steps. The agents' own plan is kept unless another plan is clearly better. A plan that leaves a hospital without power for more than 60 s is not allowed. If no plan is good enough or time runs out, the safe minimum is chosen and marked **check carefully**.
+
+**Where to see it:**
+- **Problems:** the purple **Plan check** line on each problem. Open it to see every plan, its score and why it won or lost.
+- **How solved:** a step that lists the plans that were tried.
+- **Results:** turn **Test plans before acting** on or off, and see the **Test results**: four ways of working compared on the same practice problems. **Run test** repeats it (about 2 minutes).
+
+The test results come from the simple test model, not from the real world. They are in `backend/data/bench/latest.md`.
+
+**Busier streets.** 300 more vehicles and 300 more people walk and drive in the city (460 vehicles and 380 people by default).
+
+## V41 how the agents solved it, and simpler words
+
+**Sections at the top.** The AI Agents panel now shows one section at a time. Pick it from the buttons at the top:
+
+| Section | What it shows |
+|---|---|
+| **New problem** | Start a practice problem: what happened, where, and how serious. |
+| **Problems** | Open problems, the agents' suggested steps with **Approve** / **Reject**, and closed problems. A number shows how many steps wait for you. |
+| **How solved** | The story of one problem, step by step. |
+| **Agents** | What each agent does and what it is doing now. |
+| **Results** | The Evaluator Agent's checks. |
+| Messages, Log, Tools, Memory | The details, for experts. |
+
+**How the agents solved it.** Open it from:
+- **How the agents are solving it** on a problem;
+- **How solved** next to a closed problem;
+- **How the agents solved it** in the box that opens when you click a problem's marker on the map.
+
+It shows every step in order:
+- who found the problem;
+- who the Coordinator chose to help;
+- which safety rules apply;
+- what each agent suggested, and why;
+- what the safety check said;
+- what you approved;
+- what the city did;
+- when a vehicle arrived;
+- the final result.
+
+**Play on map** replays it. The camera visits each place, a coloured light and a "Step N" label mark it, and a caption at the bottom says what happened. The caption also shows a chain of the agents, with the current one lit. Use **Back**, **Pause**, **Next** and **Close**, or click any step in the list. The story uses only what the backend recorded for that problem.
+
+**Simpler words.** The panel uses plain English, for example:
+
+| Before | Now |
+|---|---|
+| Power outage | Power cut |
+| Policy gate | Safety check |
+| Trigger incident | Start the problem |
+| Back-feed zone | Send power to area … from area … through cable … |
+
+Each suggested step also says **why** in a short sentence.
+
 ## V40 power and learning (Phase C)
 
 Phase C adds three agents: **Knowledge**, **Energy** and **Evaluator**.

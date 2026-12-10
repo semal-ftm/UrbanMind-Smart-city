@@ -2,10 +2,10 @@
 // be sampled directly at a time, including when a research client seeks backwards.
 const hours={midnight:0,dawn:5,sunrise:6,morning:8,noon:12,day:14,late:17.4,sunset:18.6,blue:19.2,night:21.5};
 Object.assign(sunStages,{
- midnight:{...sunStages.night,sky:'#0a1322',horizon:'#273243',light:.30,ambient:.34},
+ midnight:{...sunStages.night,sky:'#0f2050',horizon:'#3e4b7a',light:.38,ambient:.5},
  sunrise:{...sunStages.dawn,sky:'#97a0b1',horizon:'#efc49e',light:.81,dark:.14,strength:1.75},
  noon:{...sunStages.day,direction:[-.14,.97,-.16],sky:'#819fb9',strength:3.35},
- blue:{...sunStages.night,sky:'#394866',horizon:'#897f89',light:.47,ambient:.62,dark:.75}
+ blue:{...sunStages.night,sky:'#2d4478',horizon:'#93819a',light:.5,ambient:.64,dark:.75}
 });
 Object.assign(weatherKinds,{
  partly:{tint:'#d1d6cf',mix:.20,range:5300,direct:.85,cloud:.48},

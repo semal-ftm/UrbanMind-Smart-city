@@ -1,6 +1,6 @@
 """Coordinator Agent (deliberative, hierarchical), built as a LangGraph state graph.
 
-    vision_report -> assess -> (conditional fan-out to the required specialists only) -> collect -> summarize
+    vision_report -> assess -> (conditional fan-out to the required specialists only) -> collect -> plan_check -> summarize
 
   Specialists run in the `respond` node in dependency order: the Knowledge Agent grounds the incident in the
   city knowledge graph (facts and safety rules), the Emergency Agent picks units using Routing Agent travel
@@ -16,6 +16,9 @@
   activated.
 - Specialists that are not implemented yet are recorded as deferred delegations; no proposal is invented for
   them. `collect` reconciles whatever proposals exist with `resolve_conflicts`.
+- `plan_check` (Phase D) runs RCCA (app/rcca.py): up to 3 joint candidate plans are tested in the shadow simulator
+  from one frozen snapshot with matched seeds, scored with the risk-aware loss, and only the chosen plan's actions go
+  on to the policy gate and the operator. With the planner off, the adaptive plan goes ahead untested.
 - `summarize` builds a deterministic summary; if an LLM is configured it may rephrase the same facts.
 """
 from __future__ import annotations
@@ -88,6 +91,7 @@ class CoordinatorAgent:
     def __init__(self, state: CityState, runtime: AgentRuntime, memory: AgentMemory, llm: LLMProvider, team: Optional[dict[str, Any]] = None):
         self.city, self.runtime, self.memory, self.llm = state, runtime, memory, llm
         self.team = team or {}
+        self.planner = None   # Phase D: RccaPlanner, set by the app
         memory.set_rule("activation_rules", BASE_RULES)
         memory.set_rule("conditional_rules", CONDITIONAL_RULES)
         memory.set_rule("conflict_resolution", "one proposal per resource: highest priority, then highest utility")
@@ -105,11 +109,13 @@ class CoordinatorAgent:
         g.add_node("respond", self._respond)
         g.add_edge("respond", "collect")
         g.add_node("collect", self._collect)
+        g.add_node("plan_check", self._plan_check)
         g.add_node("summarize", self._summarize)
         g.add_edge(START, "vision_report")
         g.add_edge("vision_report", "assess")
         g.add_conditional_edges("assess", self._route, [f"delegate_{a}" for a in SPECIALISTS] + ["respond", "collect"])
-        g.add_edge("collect", "summarize")
+        g.add_edge("collect", "plan_check")
+        g.add_edge("plan_check", "summarize")
         g.add_edge("summarize", END)
         return g.compile(checkpointer=self.checkpointer)
 
@@ -236,6 +242,18 @@ class CoordinatorAgent:
         return {"plan": plan, "working": {"coordinator": {**(s.get("working", {}).get("coordinator") or {}), "plan": plan,
                                                           "delegations": s.get("delegations", [])}}}
 
+    async def _plan_check(self, s: IncidentState) -> dict[str, Any]:
+        inc, plan = s["incident"], s.get("plan") or {}
+        if not self.planner or self.planner.mode != "rcca" or not plan.get("selected"):
+            return {}
+        try:
+            new = await self.planner.check(inc, plan)
+        except Exception as exc:  # the plan check must never stop the response; say so plainly
+            await self.runtime.message("coordinator", "operator", "notice",
+                                       f"The plan check failed ({type(exc).__name__}: {exc}); the agents' plan goes ahead untested.", inc["id"])
+            return {}
+        return {"plan": new, "working": {"coordinator": {**(s.get("working", {}).get("coordinator") or {}), "plan": new}}}
+
     async def _summarize(self, s: IncidentState) -> dict[str, Any]:
         inc, det = s["incident"], s["detection"]
         deferred = [d["agent"] for d in s.get("delegations", []) if d["status"] == "deferred"]
@@ -249,6 +267,9 @@ class CoordinatorAgent:
             "proposals": s.get("plan", {}).get("proposal_count", 0),
             "proposed": [f"{p['type'].replace('_', ' ')} ({p['agent']})" for p in s.get("plan", {}).get("selected", [])],
         }
+        rcca = (s.get("plan") or {}).get("rcca")
+        if rcca:
+            facts["plan_check"] = {"plans_tested": len(rcca["plans"]), "chosen": rcca["chosen_label"], "fallback": rcca["fallback"]}
         summary = self._template(facts)
         source = "template"
         if self.llm.available:
@@ -303,6 +324,10 @@ class CoordinatorAgent:
             text += f" Safety rules: {', '.join(f['safety_rules'])}."
         if f["proposed"]:
             text += f" {len(f['proposed'])} action(s) proposed for the policy gate and operator approval."
+        if f.get("plan_check"):
+            pc = f["plan_check"]
+            text += f" Plan check: tested {pc['plans_tested']} plan(s) in a copy of the city and chose \"{pc['chosen']}\"" + (
+                " (safe fallback, needs careful review)." if pc["fallback"] else ".")
         if f["deferred_specialists"]:
             text += f" Not yet available: {', '.join(f['deferred_specialists'])}"
             text += "." if f["proposed"] else "; no response actions have been proposed."

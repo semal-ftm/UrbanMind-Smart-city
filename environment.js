@@ -5,7 +5,7 @@ const sunStages={
  day:{sky:'#6593bc',horizon:'#d5c9b6',sun:'#ffe0ad',direction:[-.70,.63,.34],strength:2.65,ambient:.94,light:1,dark:0},
  late:{sky:'#919ea9',horizon:'#e6bf94',sun:'#ffc18a',direction:[-.84,.43,.40],strength:2.55,ambient:1.0,light:.87,dark:.04},
  sunset:{sky:'#687a98',horizon:'#dd9a85',sun:'#ffae78',direction:[-.79,.17,.61],strength:1.35,ambient:.70,light:.61,dark:.43},
- night:{sky:'#101c31',horizon:'#394554',sun:'#9eb4df',direction:[-.22,.67,.71],strength:.35,ambient:.52,light:.41,dark:1}
+ night:{sky:'#14275a',horizon:'#53608c',sun:'#b7caf2',direction:[-.30,.45,.84],strength:.6,ambient:.6,light:.46,dark:1}
 };
 const weatherKinds={
  clear:{tint:'#ced9da',mix:0,range:6000,direct:1,cloud:.14},
@@ -33,7 +33,7 @@ function setAtmosphere(time,weather){
  if(!sunStages[time]||!weatherKinds[weather])return;
  env.time=time;env.weather=weather;air=atmosphere();env.revision++;
 }
-function gpuClimate(T,scene,renderer,hemi,sun,glass,water){
+function gpuClimate(T,scene,renderer,hemi,sun,glass,water,walls){
  const sky=document.createElement('canvas');sky.width=512;sky.height=256;
  const paint=sky.getContext('2d'),tex=new T.CanvasTexture(sky);
  tex.mapping=T.EquirectangularReflectionMapping;tex.colorSpace=T.SRGBColorSpace;
@@ -49,7 +49,7 @@ function gpuClimate(T,scene,renderer,hemi,sun,glass,water){
   sh.vertexShader=sh.vertexShader.replace('#include <common>','#include <common>\nvarying vec3 panePos;')
    .replace('#include <project_vertex>','#include <project_vertex>\npanePos=(modelMatrix*instanceMatrix*vec4(transformed,1.)).xyz;');
   sh.fragmentShader=sh.fragmentShader.replace('#include <common>','#include <common>\nvarying vec3 panePos;uniform float uNight;uniform float cityHour;')
-   .replace('#include <emissivemap_fragment>','#include <emissivemap_fragment>\nvec3 room=floor(panePos/vec3(3.8,3.05,4.4));float lit=step(.64,fract(sin(dot(room,vec3(12.1,17.7,41.3)))*4385.1));float late=1.-smoothstep(1.,5.,cityHour);float office=step(12.,panePos.y);float schedule=mix(.86,.44,office)*(1.-.48*late);float blind=.78+.22*smoothstep(.18,.3,fract(panePos.y/3.05));vec3 roomLight=mix(vec3(1.42,.86,.42),vec3(.89,1.07,1.16),office*.66);totalEmissiveRadiance+=powerAt(panePos.xz)*schedule*uNight*lit*roomLight*blind;');
+   .replace('#include <emissivemap_fragment>','#include <emissivemap_fragment>\nvec3 paneN=normalize(cross(dFdx(panePos),dFdy(panePos)));bool alongZ=abs(paneN.x)>abs(paneN.z);vec2 cell=vec2((alongZ?panePos.z:panePos.x)/3.8,panePos.y/3.05);vec3 room=vec3(floor(cell),floor((alongZ?panePos.x:panePos.z)/4.4));float pick=fract(sin(dot(room,vec3(12.1,17.7,41.3)))*4385.1),tone=fract(sin(dot(room,vec3(39.3,11.9,7.7)))*7919.3);float late=1.-smoothstep(1.,5.,cityHour);float office=step(12.,panePos.y);float share=mix(.58,.36,office)*(1.-.55*late);float lit=step(1.-share,pick);vec2 inPane=fract(cell);float pane=smoothstep(.07,.12,inPane.x)*(1.-smoothstep(.88,.93,inPane.x))*smoothstep(.15,.22,inPane.y)*(1.-smoothstep(.84,.9,inPane.y));pane=mix(.62,pane,clamp(1.-length(fwidth(cell))*1.6,0.,1.));vec3 roomLight=tone<.5?vec3(1.,.56,.24):tone<.82?vec3(1.,.76,.47):vec3(.70,.82,1.);roomLight=mix(roomLight,vec3(.86,.93,1.),office*.45);float level=(.32+.5*fract(tone*7.31))*(.82+.3*inPane.y);totalEmissiveRadiance+=powerAt(panePos.xz)*uNight*pane*(lit*roomLight*level+(1.-lit)*vec3(.012,.016,.03));');
  };
  water.onBeforeCompile=sh=>{
   sh.uniforms.uFlow=time;sh.uniforms.uWind=breeze;sh.uniforms.uRain=wet;
@@ -58,6 +58,14 @@ function gpuClimate(T,scene,renderer,hemi,sun,glass,water){
   sh.fragmentShader=sh.fragmentShader.replace('#include <common>','#include <common>\nvarying vec3 waterP;uniform float uFlow;uniform float uRain;uniform float uWind;')
    .replace('#include <normal_fragment_maps>','#include <normal_fragment_maps>\nvec2 uv=waterP.xz;float dx=.025*cos(uv.x*.65+uv.y*.21+uFlow), dz=.036*sin(uv.y*.82+uv.x*.29-uFlow*.81);float gust=.48+uWind*1.3;float phase=fract(sin(dot(floor(uv*.64),vec2(13.1,47.7)))*137.8);float radius=length(fract(uv*.64)-.5);float rainWave=.025*uRain*sin(radius*37.-uFlow*6.+phase*6.28)*(1.-smoothstep(.28,.49,radius));float resolutionFade=1.-smoothstep(.08,.75,length(fwidth(uv)));normal=normalize(normal+mat3(viewMatrix)*vec3(dx*gust+rainWave,0.,dz*gust-rainWave)*resolutionFade);');
  };
+ // Ordinary buildings get small lit windows after dark (glass towers have their own rooms above).
+ if(walls){const prior=walls.onBeforeCompile,priorKey=walls.customProgramCacheKey?.bind(walls);
+  walls.onBeforeCompile=(sh,r)=>{prior?.call(walls,sh,r);useCuts(sh);sh.uniforms.uNight=night;sh.uniforms.cityHour=hour;
+   sh.vertexShader=sh.vertexShader.replace('#include <common>','#include <common>\nvarying vec3 nwPos;')
+    .replace('#include <project_vertex>','#include <project_vertex>\n#ifdef USE_INSTANCING\nnwPos=(modelMatrix*instanceMatrix*vec4(transformed,1.)).xyz;\n#else\nnwPos=(modelMatrix*vec4(transformed,1.)).xyz;\n#endif');
+   sh.fragmentShader=sh.fragmentShader.replace('#include <common>','#include <common>\nvarying vec3 nwPos;uniform float uNight;uniform float cityHour;')
+    .replace('#include <emissivemap_fragment>','#include <emissivemap_fragment>\nvec3 wallN=normalize(cross(dFdx(nwPos),dFdy(nwPos)));if(abs(wallN.y)<.3&&nwPos.y>1.6){bool wz=abs(wallN.x)>abs(wallN.z);vec2 wc=vec2((wz?nwPos.z:nwPos.x)/3.1,(nwPos.y-.4)/3.05);vec3 wr=vec3(floor(wc),floor((wz?nwPos.x:nwPos.z)/6.));float wp=fract(sin(dot(wr,vec3(27.1,61.7,12.9)))*5813.7),wt=fract(sin(dot(wr,vec3(9.7,33.1,71.3)))*3127.9);float wlate=1.-smoothstep(1.,5.,cityHour);float wshare=.34*(1.-.6*wlate);vec2 wf=fract(wc);float wpane=smoothstep(.22,.27,wf.x)*(1.-smoothstep(.73,.78,wf.x))*smoothstep(.26,.32,wf.y)*(1.-smoothstep(.78,.84,wf.y));wpane*=clamp(1.-length(fwidth(wc))*2.,0.,1.);vec3 wl=wt<.62?vec3(1.,.55,.22):wt<.9?vec3(1.,.74,.44):vec3(.66,.78,1.);totalEmissiveRadiance+=powerAt(nwPos.xz)*uNight*wpane*step(1.-wshare,wp)*wl*(.3+.45*fract(wt*5.7));}');};
+  walls.customProgramCacheKey=()=>(priorKey?priorKey():'')+'-night-windows';}
  const glow=new T.Group();scene.add(glow);
  const haloCanvas=document.createElement('canvas');haloCanvas.width=haloCanvas.height=48;
  const hc=haloCanvas.getContext('2d'),rad=hc.createRadialGradient(24,24,0,24,24,24);
@@ -66,9 +74,31 @@ function gpuClimate(T,scene,renderer,hemi,sun,glass,water){
  const gp=new T.BufferGeometry();gp.setAttribute('position',new T.Float32BufferAttribute(lampLocations.flatMap(p=>[p[0],6.87,p[1]]),3));
  const pm=new T.PointsMaterial({size:4.1,map:halo,transparent:true,depthWrite:false,blending:T.AdditiveBlending});glow.add(new T.Points(gp,pm));
  pm.onBeforeCompile=sh=>{useCuts(sh);sh.vertexShader=sh.vertexShader.replace('#include <common>','#include <common>\nvarying vec2 lampPos;').replace('#include <begin_vertex>','#include <begin_vertex>\nlampPos=position.xz;');sh.fragmentShader=sh.fragmentShader.replace('#include <common>','#include <common>\nvarying vec2 lampPos;').replace('#include <map_particle_fragment>','#include <map_particle_fragment>\nif(powerAt(lampPos)<.5)discard;');};
+  // Warm pools of light on the street under every lamp; they switch off inside a power cut.
+ const poolCanvas=document.createElement('canvas');poolCanvas.width=poolCanvas.height=64;
+ {const p=poolCanvas.getContext('2d'),g=p.createRadialGradient(32,32,0,32,32,32);g.addColorStop(0,'rgba(255,205,140,.9)');g.addColorStop(.35,'rgba(255,190,120,.42)');g.addColorStop(1,'rgba(255,180,110,0)');p.fillStyle=g;p.fillRect(0,0,64,64);}
+ const poolTex=new T.CanvasTexture(poolCanvas),poolGeo=new T.PlaneGeometry(1,1).rotateX(-Math.PI/2);
+ const poolMat=new T.MeshBasicMaterial({map:poolTex,transparent:true,depthWrite:false,blending:T.AdditiveBlending,opacity:0});
+ poolMat.onBeforeCompile=sh=>{useCuts(sh);sh.vertexShader=sh.vertexShader.replace('#include <common>','#include <common>\nvarying vec2 poolAt;').replace('#include <begin_vertex>','#include <begin_vertex>\npoolAt=(modelMatrix*instanceMatrix*vec4(0.,0.,0.,1.)).xz;');sh.fragmentShader=sh.fragmentShader.replace('#include <common>','#include <common>\nvarying vec2 poolAt;').replace('#include <map_fragment>','#include <map_fragment>\nif(powerAt(poolAt)<.5)discard;');};
+ const pools=new T.InstancedMesh(poolGeo,poolMat,Math.max(1,lampLocations.length)),pose=new T.Matrix4();
+ lampLocations.forEach((p,i)=>{pose.makeScale(14,1,14);pose.setPosition(p[0],.33,p[1]);pools.setMatrixAt(i,pose);});
+ pools.count=lampLocations.length;pools.renderOrder=1;scene.add(pools);
+ // Headlights, tail lights and signal lamps get a soft glow after dark.
+ const glowMax=4096,glowPos=new Float32Array(glowMax*3),glowCol=new Float32Array(glowMax*3),glowGeo=new T.BufferGeometry(),tint=new T.Color();
+ glowGeo.setAttribute('position',new T.BufferAttribute(glowPos,3));glowGeo.setAttribute('color',new T.BufferAttribute(glowCol,3));glowGeo.setDrawRange(0,0);
+ const glowMat=new T.PointsMaterial({size:2.6,map:halo,vertexColors:true,transparent:true,depthWrite:false,blending:T.AdditiveBlending});
+ const carGlow=new T.Points(glowGeo,glowMat);carGlow.frustumCulled=false;scene.add(carGlow);
  const lamps=Array.from({length:4},()=>{const p=new T.PointLight(0xffcd8e,0,26,2);scene.add(p);return p;});
  const teaLight=new T.PointLight(0xffd19b,0,16,2);scene.add(teaLight);let lampKey='';
- return {wet,time,dispose(){probe?.dispose();gen.dispose();tex.dispose();halo.dispose();},update(focus){
+  return {wet,time,dispose(){probe?.dispose();gen.dispose();tex.dispose();halo.dispose();poolTex.dispose();},
+  lightGlow(list){
+   const n=air.dark>.15?Math.min(glowMax,list.length):0;
+   for(let i=0;i<n;i++){const o=list[i];glowPos[i*3]=o.x;glowPos[i*3+1]=o.y;glowPos[i*3+2]=o.z;tint.set(o.col);glowCol[i*3]=tint.r;glowCol[i*3+1]=tint.g;glowCol[i*3+2]=tint.b;}
+   glowGeo.setDrawRange(0,n);if(n){glowGeo.attributes.position.needsUpdate=true;glowGeo.attributes.color.needsUpdate=true;}glowMat.opacity=Math.min(1,air.dark*1.1);
+  },
+  update(focus){
+   const nightNow=air.dark;
+   poolMat.opacity=nightNow*.42;pools.visible=nightNow>.1;
   const changed=last!==env.revision,cloudTick=Math.floor((climateState.mode==='off'?0:env.clock)/4);
   if(changed||lastCloud!==cloudTick){
    const g=paint.createLinearGradient(0,0,0,256);g.addColorStop(0,air.sky);g.addColorStop(.49,air.horizon);g.addColorStop(.52,air.haze);g.addColorStop(1,seasonColor('#727568','#172333',air.dark));paint.fillStyle=g;paint.fillRect(0,0,512,256);
@@ -78,7 +108,8 @@ function gpuClimate(T,scene,renderer,hemi,sun,glass,water){
     paint.globalAlpha=(.24+.7*climateState.weather.cloud)*(1-.93*air.dark);
     paint.drawImage(clouds,shift-512,0,512,127);paint.drawImage(clouds,shift,0,512,127);
    }
-   paint.restore();tex.needsUpdate=true;scene.background=tex;lastCloud=cloudTick;
+   // three.js caches the cube map made from an equirect background; dispose drops that cache so the new sky shows.
+   paint.restore();tex.dispose();tex.needsUpdate=true;scene.background=tex;lastCloud=cloudTick;
   }
   if(changed){
    const pk=[Math.floor(climateState.hour*2),Math.round(climateState.weather.mix*5),env.quality].join('/');

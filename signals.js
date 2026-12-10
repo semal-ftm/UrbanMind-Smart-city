@@ -36,8 +36,26 @@ function buildSignals(){
      best={j,axis,x,z,dx:ux*side,dz:uz*side,road:r,side};score=error;
     }
    }
-   if(!best)continue;
-   const h=best,r=h.road,laneWidth=r.oneWay?r.w:r.w/2;
+   if(best)placeHead(best,near);
+  }
+  // Skewed or diagonal legs miss the four axis searches above; give each uncovered leg
+  // its own head so no approach drives into the junction unsignalled.
+  for(const r of near){
+   const da=Math.hypot(r.x1-j.x,r.z1-j.z),db=Math.hypot(r.x2-j.x,r.z2-j.z);
+   if(Math.min(da,db)>8||r.len<8)continue;
+   const s=db<da?1:-1,k=r.index*2+Number(s===1);
+   if((r.oneWay&&r.oneWay!==s)||approachesByRoad.get(k)?.some(e=>e.head.j===j))continue;
+   const ux=(r.x2-r.x1)/r.len,uz=(r.z2-r.z1)/r.len,along=(j.x-r.x1)*ux+(j.z-r.z1)*uz;
+   const back=Math.min(18,s===1?along-1:r.len-1-along);
+   if(back<6)continue;
+   const d=along-s*back;
+   placeHead({j,axis:Math.abs(ux)>Math.abs(uz)?'EW':'NS',x:r.x1+ux*d,z:r.z1+uz*d,dx:ux*s,dz:uz*s,road:r,side:s,extra:true},near);
+  }
+ }
+ stepSignals(0);
+}
+function placeHead(h,near){
+   const r=h.road,laneWidth=r.oneWay?r.w:r.w/2;
    const offset=r.oneWay?0:r.w/4;
    const at=o=>[h.x+h.dz*o,h.z-h.dx*o];
    const [bx,bz]=at(offset);
@@ -57,9 +75,6 @@ function buildSignals(){
     if(!approachesByRoad.has(k))approachesByRoad.set(k,[]);
     approachesByRoad.get(k).push({head:h,distance});
    }
-  }
- }
- stepSignals(0);
 }
 function updateDarkHeads(){
  const events=liveEffects('signal');
@@ -69,6 +84,21 @@ function updateDarkHeads(){
  }
  for(const h of signalHeads)h.dark=darkAt(h.px,h.pz)||events.some(e=>e.junction===h.j.id||Math.hypot(e.x-h.j.x,e.z-h.j.z)<e.radius);
 }
+// Vehicles that entered a junction on one axis must clear the box before the cross
+// axis is released; the junction is large at display scale, so all-red alone is too short.
+const signalClearRadius=16, signalClearHold=12;
+function updateSignalClearance(fleet,now){
+ for(const j of signalSites){
+  if(j.lastPhase!==j.phase){j.lastPhase=j.phase;j.phaseAt=now;}
+  j.busyNS=j.busyEW=0;
+ }
+ for(const v of fleet){
+  const c=v.crossing;if(!c)continue;
+  const r=v.road,t=v.sign===1?v.t:1-v.t,x=r.x1+(r.x2-r.x1)*t,z=r.z1+(r.z2-r.z1)*t;
+  if(v.stored||Math.hypot(x-c.j.x,z-c.j.z)>signalClearRadius){v.crossing=null;continue;}
+  if(c.axis==='NS')c.j.busyNS++;else c.j.busyEW++;
+ }
+}
 function drawSignals(){
  updateDarkHeads();
  for(const h of signalHeads){
@@ -77,6 +107,7 @@ function drawSignals(){
    const lit=!h.dark&&i===active;
    box(moving,h.px-h.dx*.33,4.94-i*.58,h.pz-h.dz*.33,.45,.44,.085,
     lit?['#ff482e','#ffc346','#3ae478'][i]:'#424841',Math.atan2(h.dx,h.dz));
+   if(lit)movingShapes.at(-1).emits=true;
   }
  }
 }
@@ -87,8 +118,13 @@ function signalGap(v,dt){
  let gap=Infinity;
  for(const e of entries||[]){
   const h=e.head,d=e.distance-v.t*v.road.len-bodyLengths[v.kind]/2-.35;
-  if(d<-.001||d>65)continue; // A vehicle beyond the line must clear the intersection.
-  if(!h.dark&&h.j.phase===h.axis){if(v.signalPass===h)v.signalPass=null;continue;}
+  if(d<-.001){if(d>-6&&v.crossing?.j!==h.j)v.crossing={j:h.j,axis:h.axis};continue;} // beyond the line: clearing the box
+  if(d>65)continue;
+  if(!h.dark&&h.j.phase===h.axis){
+   if(v.signalPass===h)v.signalPass=null;
+   const cross=h.axis==='NS'?h.j.busyEW:h.j.busyNS,since=movement.tick-(h.j.phaseAt??-Infinity);
+   if(!(cross>0&&since<signalClearHold&&d<4))continue; // wait for cross traffic to clear the box
+  }
   if(v.signalPass===h)continue;
   if(h.dark){
    if(d<.35&&v.velocity<.25){v.darkWait=(v.darkWait||0)+dt;if(v.darkWait>=1&&(!darkReservations.has(h.j)||darkReservations.get(h.j)===v)){darkReservations.set(h.j,v);v.signalPass=h;v.darkWait=0;continue;}}

@@ -172,6 +172,8 @@ class Incident(BaseModel):
     required_agents: list[str] = Field(default_factory=list)
     summary: Optional[str] = None
     summary_source: Optional[Literal["template", "llm"]] = None
+    # Phase D: short result of the RCCA plan check (the full record is the plan.compared event).
+    plan_check: Optional[dict[str, Any]] = None
     created_at: float = Field(default_factory=now)
     updated_at: float = Field(default_factory=now)
 

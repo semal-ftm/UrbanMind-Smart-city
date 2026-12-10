@@ -103,6 +103,11 @@ class IncidentService:
             incident.summary, incident.summary_source = result.get("summary"), result.get("summary_source")
             deferred = any(d["status"] == "deferred" for d in result.get("delegations", []))
             selected = result.get("plan", {}).get("selected", [])
+            rcca = result.get("plan", {}).get("rcca")
+            if rcca:
+                incident.plan_check = {"plans": len(rcca["plans"]), "chosen": rcca["chosen"], "label": rcca["chosen_label"],
+                                       "fallback": rcca["fallback"], "needs_review": rcca["needs_review"], "predicted": rcca["predicted"],
+                                       "why": rcca["why"]}
             actions = await self.executor.submit(incident, selected) if self.executor and selected else []
             if incident.status in ("responding", "on_scene", "stabilised"):
                 pass  # auto-approval already executed something

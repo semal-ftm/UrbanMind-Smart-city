@@ -132,9 +132,12 @@ def test_policy_gate_rules(city, hub):
     assert not passed(gate.check(act("close_road", road=4, reason="test")))
 
 
-def test_full_response_with_operator_approval(app):
-    """Accident -> proposals -> policy gate -> operator approval -> browser executes -> on scene -> release."""
-    with TestClient(app) as client:
+def test_full_response_with_operator_approval(app_adaptive):
+    """Accident -> proposals -> policy gate -> operator approval -> browser executes -> on scene -> release.
+
+    Runs with the Phase D plan check off: on this empty road the closure and the green hold change nothing in the
+    shadow simulator, so RCCA would (correctly) drop them. The RCCA version of this flow is in test_phase_d.py."""
+    with TestClient(app_adaptive) as client:
         with client.websocket_connect("/ws", headers=ORIGIN) as ws:
             assert ws.receive_json()["type"] == "hello"
             ws.send_json({"type": "city.static", "data": grid_city()})

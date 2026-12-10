@@ -52,3 +52,9 @@ def settings(tmp_path):
 @pytest.fixture
 def app(settings):
     return create_app(settings)
+
+
+@pytest.fixture
+def app_adaptive(tmp_path):
+    """Phase B/C behaviour: the agents' plan goes to the operator without the Phase D plan check (controller C)."""
+    return create_app(Settings(database_path=tmp_path / "c.db", allowed_origins=("http://127.0.0.1:8080",), planner_mode="off"))

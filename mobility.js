@@ -62,6 +62,7 @@ function transition(v){
 function trafficStep(dt){
  movement.tick+=dt;movement.lanes.clear();updateDarkHeads();
  const fleet=typeof trafficFleet==='function'?trafficFleet():cars;
+ if(typeof updateSignalClearance==='function')updateSignalClearance(fleet,movement.tick);
  for(const v of fleet)if(!v.stored)useLane(v);
  for(const [key,until] of movement.locks)if(until<movement.tick)movement.locks.delete(key);
  for(const v of fleet){

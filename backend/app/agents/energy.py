@@ -131,36 +131,43 @@ class EnergyAgent:
                 await self.runtime.message("knowledge", self.name, "report",
                                            ("Tie lines: " + "; ".join(f"{t['neighbour']} ({t['length']:.0f} m)" for t in ties)) if ties
                                            else f"The graph has no tie line from zone {zone}.", iid, {"ties": ties})
-                candidates = []
-                for t in ties:
-                    n = t["neighbour"]
-                    ns = self.zone_state(n)
-                    why = None
-                    if not ns.get("powered") or ns.get("faulted"):
-                        why = "it is without power itself"
-                    elif ns.get("fed_from"):
-                        why = f"it is itself back-fed from {ns['fed_from']}"
-                    elif self.feeding(n):
-                        why = f"its substation already back-feeds {self.feeding(n)}"
-                    elif float(t["length"]) > RULES["max_tie_m"]:
-                        why = "the tie line is too long"
-                    candidates.append((t, why))
-                usable = [t for t, why in candidates if why is None]
+                usable, candidates = self.backfeed_options(ties)
                 if not usable:
                     await self.runtime.message(self.name, "coordinator", "notice",
                                                f"Zone {zone} cannot be back-fed: " + "; ".join(f"{t['neighbour']}: {why}" for t, why in candidates) if candidates
                                                else f"Zone {zone} has no tie line in the knowledge graph.", iid)
                 else:
-                    t = min(usable, key=lambda t: float(t["length"]))
-                    info = zf.get("info") or {}
-                    crit = len(zf.get("critical", []))
-                    out.append({"agent": self.name, "type": "backfeed_zone", "resource": f"zone:{zone}",
-                                "params": {"zone": zone, "from_zone": t["neighbour"], "from_substation": t["substation"], "tie": t["tie"],
-                                           "tie_m": float(t["length"]), "buildings": int(info.get("buildings") or 0)},
-                                "priority": RULES["backfeed_priority"], "utility": round(5 * crit + int(info.get("buildings") or 0) / 100, 1),
-                                "rationale": f"Back-feed zone {zone} from {t['neighbour']} through tie {t['tie']} ({float(t['length']):.0f} m): "
-                                             f"restores {int(info.get('buildings') or 0)} buildings and {crit} critical facilities (rule R4)."})
+                    out.append(self.backfeed_proposal(zone, usable[0], zf))
         return out
+
+    def backfeed_options(self, ties: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[tuple[dict[str, Any], Optional[str]]]]:
+        """Tie lines that could back-feed a dark zone now (shortest first), and every tie with the reason it cannot."""
+        candidates: list[tuple[dict[str, Any], Optional[str]]] = []
+        for t in ties:
+            n = t["neighbour"]
+            ns = self.zone_state(n)
+            why = None
+            if not ns.get("powered") or ns.get("faulted"):
+                why = "it is without power itself"
+            elif ns.get("fed_from"):
+                why = f"it is itself back-fed from {ns['fed_from']}"
+            elif self.feeding(n):
+                why = f"its substation already back-feeds {self.feeding(n)}"
+            elif float(t["length"]) > RULES["max_tie_m"]:
+                why = "the tie line is too long"
+            candidates.append((t, why))
+        usable = sorted((t for t, why in candidates if why is None), key=lambda t: float(t["length"]))
+        return usable, candidates
+
+    def backfeed_proposal(self, zone: str, t: dict[str, Any], zf: dict[str, Any]) -> dict[str, Any]:
+        info = zf.get("info") or {}
+        crit = len(zf.get("critical", []))
+        return {"agent": self.name, "type": "backfeed_zone", "resource": f"zone:{zone}",
+                "params": {"zone": zone, "from_zone": t["neighbour"], "from_substation": t["substation"], "tie": t["tie"],
+                           "tie_m": float(t["length"]), "buildings": int(info.get("buildings") or 0)},
+                "priority": RULES["backfeed_priority"], "utility": round(5 * crit + int(info.get("buildings") or 0) / 100, 1),
+                "rationale": f"Back-feed zone {zone} from {t['neighbour']} through tie {t['tie']} ({float(t['length']):.0f} m): "
+                             f"restores {int(info.get('buildings') or 0)} buildings and {crit} critical facilities (rule R4)."}
 
     async def _fire(self, iid: str, loc: dict[str, Any], rules: set[str]) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []

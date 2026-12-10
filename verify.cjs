@@ -196,6 +196,21 @@ const waiting=makeDriver('bus',limit);waiting.velocity=0;head.dark=true;
 for(let i=0;i<9;i++)assert(signalGap(waiting,.1)<.001);
 signalGap(waiting,.1);assert.equal(signalGap(waiting,.1),Infinity);head.dark=false;
 assert(signalHeads.every(h=>h.road.kind!=='underpass'));
+// A green approach waits while cross traffic is still clearing the box, but only briefly.
+waiting.signalPass=null;head.j.phase=head.axis;updateSignalClearance([],movement.tick);
+head.j[head.axis==='NS'?'busyEW':'busyNS']=1;assert(signalGap(waiting,.1)<.001);
+head.j.phaseAt=movement.tick-signalClearHold-1;assert.equal(signalGap(waiting,.1),Infinity);
+updateSignalClearance([],movement.tick);assert.equal(head.j.busyNS+head.j.busyEW,0);
+// Every leg that ends at a signalised junction, skewed or diagonal, is signalled.
+for(const j of signalSites)for(const r of [...streetsNear(j.x,j.z,30)]){
+ if(r.w<8||(r.kind&&r.kind!=='service')||r.bridge||r.len<12)continue;
+ const da=Math.hypot(r.x1-j.x,r.z1-j.z),db=Math.hypot(r.x2-j.x,r.z2-j.z),s=db<da?1:-1;
+ if(Math.min(da,db)>8||(r.oneWay&&r.oneWay!==s))continue;
+ assert(approachesByRoad.get(r.index*2+Number(s===1))?.some(e=>e.head.j===j),'unsignalled leg '+r.index+' at '+j.id);
+}
+// Lit lamps are emissive so signals read at night.
+movingShapes.length=0;drawSignals();
+assert(movingShapes.filter(o=>['#ff482e','#ffc346','#3ae478'].includes(o.col)).every(o=>o.emits));movingShapes.length=0;
 console.log('Bus stop line, queued car, green release, amber clearance and dark-signal dwell passed.');
 }
 console.log('Pedestrian arrivals',completed);assert(completed.every(Boolean)&&crossed);

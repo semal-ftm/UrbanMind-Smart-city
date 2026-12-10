@@ -82,6 +82,7 @@ function renderFocusPanel(){
   '<dl><dt>Type</dt><dd>'+esc(p.type)+'</dd><dt>ID</dt><dd>'+esc(p.id)+'</dd><dt>Power zone</dt><dd><span class="focus-dot" style="background:'+esc(ZONE_COL[power.zone]||'#888')+'"></span>'+esc(power.zone)+esc(near)+(power.state?' · '+power.state:'')+'</dd></dl>';
  panel.style.borderColor=p.color||'#ffffff26';panel.hidden=false;
  panel.querySelector('.focus-close').onclick=clearFocus;
+ if(typeof storyFocusHook==='function')storyFocusHook(panel,p);
 }
 function installFocus(){
  const style=document.createElement('style');

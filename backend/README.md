@@ -1,12 +1,13 @@
-# UrbanMind-X agent backend (Phase C)
+# UrbanMind-X agent backend (Phase D)
 
 A Python service that the existing Three.js city connects to. It receives the city's state and runs eight agents on operator-triggered (simulated) incidents: Vision, Coordinator, Emergency, Routing, Traffic, Knowledge, Energy and Evaluator. It streams every agent status, message, tool call and action to the AI Agent Monitor in the browser.
 
 Agents only **propose** actions. Each proposal goes through the same path:
 
 ```
-agent proposal -> policy gate (fixed rules) -> operator Approve / Reject -> policy gate again
-               -> executor -> browser simulation applies it -> acknowledgement -> executed / failed
+agent proposals -> plan check (RCCA: up to 3 candidate plans tested in the shadow simulator) -> chosen plan
+                -> policy gate (fixed rules) -> operator Approve / Reject -> policy gate again
+                -> executor -> browser simulation applies it -> acknowledgement -> executed / failed
 ```
 
 ## Start it
@@ -47,7 +48,7 @@ python -m pytest -q
 | Road closures | Browser | Agent closures happen only through approved actions applied by the executor. The browser reports every closure in telemetry. |
 | Incidents, agent state, memory, actions | Backend | |
 
-A future `SumoAdapter` (Phase D) takes over vehicle movement and signals; the browser then becomes a viewer.
+Shadow runs (Phase D) work on a frozen copy of this mirror and never write to it or to the browser. A future `SumoAdapter` would take over vehicle movement and signals; the browser would then become a viewer.
 
 ## Layout
 
@@ -64,6 +65,9 @@ app/
   llm.py           one shared Groq client, explanations only
   incidents.py     observation -> Vision -> incident -> Coordinator graph -> executor
   policy.py        deterministic policy gate (fixed rules, no LLM)
+  shadow.py        Phase D shadow simulator: traffic, units and power on a frozen snapshot (pure, seeded)
+  rcca.py          Phase D RCCA planner: snapshot, <=3 candidates, policy check, shadow runs, risk-aware choice
+  bench.py         Phase D benchmark runner: controllers A-D and ablations on matched scenarios
   executor.py      approval, execution through the adapter, unit reports, release
   agents/
     registry.py    contracts for all eight agents (inputs, outputs, activation, tools)
@@ -80,7 +84,7 @@ app/
   adapters/
     base.py        SimulationAdapter protocol
     threejs.py     browser simulation adapter (sends approved actions, waits for acknowledgements)
-    sumo.py        SUMO/TraCI adapter (Phase D, not implemented)
+    sumo.py        SUMO/TraCI: availability check and plain-XML network export (prepared, not active)
 tests/             pytest suite (synthetic grid city)
 ```
 
@@ -184,6 +188,64 @@ The Coordinator's `respond` node runs these three in dependency order.
 - `backfeed_zone`: both zones exist, the target zone is dark, the source zone is healthy and not already feeding another zone, and the tie line exists and is at most 4 km.
 - `isolate_power`: the target exists, isn't a substation, and isn't already isolated. A hospital needs its backup first: a pending backup is enough at proposal, but it must be running at execution.
 
+## Phase D: plan check (RCCA) and benchmarks
+
+**Where it runs.** A new node in the Coordinator's LangGraph graph: `collect -> plan_check -> summarize`. Only the chosen plan's actions go on to the policy gate and the operator. Everything else is kept in the plan record as "not chosen".
+
+**Steps** (`rcca.py`, proposal sections 10–11):
+1. **Snapshot.** Freeze the planning state as plain data: roads within 500 m of the incident plus every route and detour road, their live vehicle counts, closures, signal junctions, power zones (live state, load, capacity), hospitals and the units being dispatched.
+2. **Candidates.** Build at most 3 plans: the agents' plan (controller C); one variant (another back-feed source, keep the road open, no green holds, or generators only: the first that applies); and the safe minimum (dispatches, routes, generators and required isolation).
+3. **Policy check.** Check every action of every candidate with the real `PolicyGate`, in that candidate's own context. Blocked actions are left out of the shadow run.
+4. **Shadow runs.** Run each candidate 5 times (600 s horizon, 5 s steps) from the same snapshot, with the same 5 seeds for every candidate.
+5. **Scoring.** `L(p) = 0.35·response + 0.20·delay + 0.25·downtime + 0.15·cascade + 0.05·cost`. Each term is divided by a fixed reference (300 s, 300 s/vehicle, 600 weighted s, 5, 40 actions) and capped at 3. The score is the mean over the seeds plus 0.5 × its spread (risk aversion).
+6. **Choice.** The lowest score among the allowed plans wins, but the agents' plan is replaced only when another plan is clearly better: at least 2 % and 0.005 lower. Smaller differences are within the noise of a short, simple simulation. **Hard rule:** a plan that leaves a hospital without power for more than 60 s is not allowed. If no plan is allowed, or the 5 s budget runs out, the safe minimum is chosen and flagged `needs_review`.
+7. **Commit check.** If the city changed during planning (closures, power state or the static city), plan again once. The executor still checks every action again just before it runs.
+8. **Feedback.** Predicted arrival times are kept. When a unit really arrives, the Evaluator compares the two (`shadow_predicted_s`). The observed/predicted ratio calibrates later shadow travel times (median of the last 20, at least 3, clamped to 0.6–2.0). The plan record is stored in the Coordinator's episodic memory.
+
+**Shadow model** (`shadow.py`; every parameter is in `MODEL`):
+
+| Part | How it is modelled |
+|---|---|
+| Roads | Whole roads, not single cars. Speed falls with density (Greenshields), and each seed adds demand noise. |
+| Accident | One lane is blocked and the queue grows. Closing the road drains it and moves its flow to the detour, split by direction. |
+| Junctions | A working signal adds ~5.75 s per vehicle. A dark signal is an all-way stop whose delay grows with the queue. |
+| Units | Faster than traffic, but slowed by density. They wait part of a red light unless the plan holds the light green; the held cross traffic then pays for it. |
+| Switching times | Generator ~15 s, remote isolation ~10 s, back-feed ~45 s. Without remote isolation, fire crews wait 180 s for the utility. |
+| Substations | A substation carries its own peak load × 1.1 (at least 20 units). A back-fed load above that can **trip** the source substation, which darkens both zones: this is the cascade RCCA looks for. |
+| Downtime | Hospital-seconds + 0.25 × dark-signal-seconds + dark building-seconds / 200. |
+| Cascade | Overload exposure + tripped zones (weighted by their hospitals, junctions and buildings) + detours that load a hospital's access roads. |
+
+**Benchmark** (`bench.py`, proposal section 16): run `python -m app.bench --seeds 5`, or use **Run test** in the monitor's Results tab.
+- **Controllers:**
+  - A: fixed rules;
+  - B: independent specialists;
+  - C: the adaptive agents (plan check off);
+  - D: RCCA;
+  - plus two ablations: D without the cascade term, and D with one run per plan.
+- **Scenarios:** five (accident, fire, small-zone outage, large-zone outage, compound) × three traffic loads × N seeds, in one synthetic 7 × 7 test city with four power zones of different size.
+- **Matched starts:** every controller starts from the same live state.
+- **Truth runs:** outcomes are measured with seeds the planner never saw, and with model parameters shifted by up to ±15 %.
+- **Output:** `data/bench/latest.json` and `latest.md`.
+
+**Latest results** (75 matched instances, `data/bench/latest.md`; lower is better):
+
+| Controller | Loss | Response (s) | Hospital without power (s) | Cascade | Trip chance |
+|---|---|---|---|---|---|
+| A fixed rules | 0.39 | 56.8 | 15.8 | 4.45 | 0.32 |
+| B independent | 0.39 | 57.4 | 15.8 | 4.45 | 0.32 |
+| C adaptive | 0.39 | 53.2 | 16.2 | 4.49 | 0.32 |
+| D RCCA | **0.27** | 54.9 | **9.0** | **0.60** | **0.02** |
+
+- **D vs C (paired):**
+  - Loss is lower by 0.118 ± 0.045 (D better in 40 cases, same in 28, worse in 7).
+  - Substation trips fall from 32 % to 2 %.
+  - Cascade exposure falls from 4.5 to 0.6.
+- **Cost:** help arrives **1.7 ± 0.8 s later** with D (worse in 18 cases, never better), because it sometimes drops green-light holds or a closure. Planning takes about 0.4 s longer.
+- **Where the gain comes from:** outages. RCCA avoids back-feeding from a substation that would be overloaded, and picks another source or generators only. For accidents and fires the scores are almost the same.
+- **Ablations:**
+  - Without the cascade term: more risk (cascade 0.92, trips 5 %).
+  - With one run per plan: more hospital downtime (11.8 s against 9.0 s), and more risk (cascade 0.96).
+
 ## WebSocket protocol (`/ws`)
 
 **Browser → backend:**
@@ -196,6 +258,7 @@ The Coordinator's `respond` node runs these three in dependency order.
 | `incident.close` | `{id}` |
 | `action.decide` | `{incident_id, action_ids (empty = all waiting), decision: approve or reject}` |
 | `approval.mode` | `{mode: operator or auto}` |
+| `planner.mode` | `{mode: rcca or off}`: turn the Phase D plan check on or off. |
 | `action.ack` | `{action_id, ok, detail}`: the simulation applied an action, or refused it. |
 | `unit.event` | `{unit, incident, event: arrived or off_route, road, sign, t}` |
 | `ping` | — |
@@ -217,6 +280,9 @@ The Coordinator's `respond` node runs these three in dependency order.
 | `action.execute` | Sent only to the simulation tab: apply an approved action. |
 | `approval.mode` | The approval mode changed. |
 | `evaluation.created` | The Evaluator wrote an evaluation. |
+| `plan.compared` | The plan check finished: every candidate with its actions, KPIs, score, risks, and the choice and why. |
+| `planner.mode` | The plan check was turned on or off. |
+| `benchmark.status` | Progress and the latest results of a benchmark run (not stored). |
 | `error` | A message was rejected. |
 
 ## REST
@@ -239,10 +305,17 @@ The Coordinator's `respond` node runs these three in dependency order.
 | `GET /api/knowledge/graph.ttl` | The whole graph as Turtle. |
 | `POST /api/knowledge/query` | `{query}`: a read-only SPARQL SELECT or ASK. |
 | `GET /api/evaluations?incident_id=` | Evaluations and the current ETA calibration. |
+| `GET /api/planner` / `POST /api/planner {mode}` | Plan-check settings (weights, limits, shadow model, SUMO status); turn it on or off. |
+| `GET /api/plans/{incident_id}` | The full plan-check record of an incident. |
+| `GET /api/benchmarks/latest` | The latest benchmark report. |
+| `POST /api/benchmarks/run {seeds}` | Start a benchmark in the background (1–10 seeds; one at a time). |
 
-## Known limitations (Phase C)
+## Known limitations (Phase D)
 
-- **Simple power model:** each zone is one circle around its substation, and a tie line can carry a whole zone. There are no load flows or line capacities.
+- **Shadow model, not SUMO:** shadow runs use the simple built-in model above. SUMO isn't installed here. `adapters/sumo.py` can export the road network for `netconvert`, but TraCI isn't connected yet.
+- **The benchmark grades with the same model family:** its truth runs use unseen seeds and shifted parameters, but they are still this simple model. The results are evidence about the model only, not about real traffic or real grids.
+- **Weights were tuned once:** the cost reference was raised from 8 to 40 after the first development runs. That included one run on the benchmark city, so the benchmark city isn't a strictly untouched test set.
+- **Simple power model:** each zone is one circle around its substation. Its load is its building count, and its capacity is that load × 1.1. There are no load flows and no line limits.
 - **No document retrieval yet:** the Knowledge Agent answers only from the graph, not from local documents.
 - **One simulation tab:** actions go to the browser tab that last sent the city. Other tabs only watch.
 - **Arrival times use wall-clock time:** they become inaccurate if the browser tab is paused or throttled.
@@ -267,8 +340,9 @@ The Coordinator's `respond` node runs these three in dependency order.
 - Fire and power-outage scenarios end to end.
 - Not done yet: local document retrieval and persistent working-memory checkpoints.
 
-**Phase D**
-- SUMO/TraCI adapter as the authoritative simulator.
-- RCCA candidate plans.
-- Isolated shadow simulations.
-- Risk-aware plan comparison and benchmarks.
+**Phase D** (done, except where noted)
+- RCCA candidate plans (at most 3), checked by the policy gate in each plan's own context.
+- Isolated, seeded shadow simulations (built-in model), with a time budget and a safe fallback.
+- Risk-aware plan comparison with a hospital hard constraint, and prediction feedback from observed arrivals.
+- Benchmark runner: controllers A–D, two ablations, paired D-vs-C statistics, and a report.
+- Not done yet: SUMO/TraCI as the authoritative simulator (only the plain-XML network export and an availability check exist).

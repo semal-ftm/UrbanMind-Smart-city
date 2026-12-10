@@ -20,6 +20,7 @@ class Settings:
     port: int = 8000
     allowed_origins: tuple[str, ...] = field(default=("http://127.0.0.1:8080", "http://localhost:8080"))
     database_path: Path = BACKEND_DIR / "data" / "urbanmind.db"
+    planner_mode: str = "rcca"   # Phase D: "rcca" tests plans in the shadow simulator first; "off" = adaptive plan untested
 
     @property
     def llm_configured(self) -> bool:
@@ -41,4 +42,5 @@ def load_settings() -> Settings:
         port=int(os.getenv("BACKEND_PORT", "8000")),
         allowed_origins=origins,
         database_path=db,
+        planner_mode=os.getenv("PLANNER_MODE", "rcca").strip().lower(),
     )

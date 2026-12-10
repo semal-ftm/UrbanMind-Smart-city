@@ -46,6 +46,7 @@ class EvaluatorAgent:
         self.evaluations: dict[str, Evaluation] = {}
         self._arrived: set[tuple[str, str]] = set()
         self._watch: dict[tuple[str, str], asyncio.Task] = {}
+        self.planner = None   # Phase D: the RCCA planner, told about arrivals so its shadow travel times learn
         memory.set_rule("evaluation_rules", {k: v for k, v in RULES.items()})
         samples = memory.rule("eta_ratio_samples", []) or []
         self.routing.calibration = self._factor(samples)
@@ -113,10 +114,12 @@ class EvaluatorAgent:
         await self.runtime.status(self.name, "processing", f"Evaluating arrival of {unit}", incident_id=incident_id)
         err = (actual_s - predicted_s) / predicted_s
         verdict = "good" if abs(err) <= RULES["eta_good_error"] else "acceptable" if abs(err) <= RULES["eta_acceptable_error"] else "poor"
+        shadow = self.planner.observe_arrival(incident_id, unit, actual_s) if self.planner else None
+        extra = {"shadow_predicted_s": round(shadow, 1), "shadow_error_pct": round((actual_s - shadow) / shadow * 100, 1)} if shadow else {}
         ev = Evaluation(id=self.bus.next_id("EVAL"), incident_id=incident_id, trigger="arrival", subject=f"{label} {unit}",
-                        predicted={"eta_s": predicted_s}, observed={"travel_s": round(actual_s, 1)},
+                        predicted={"eta_s": predicted_s, **({"shadow_eta_s": shadow} if shadow else {})}, observed={"travel_s": round(actual_s, 1)},
                         metrics={"predicted_s": round(predicted_s, 1), "actual_s": round(actual_s, 1), "error_pct": round(err * 100, 1),
-                                 "calibration_used": self.routing.calibration},
+                                 "calibration_used": self.routing.calibration, **extra},
                         verdict=verdict, verified=True,
                         notes=["observed in the simulation (unit.event arrived)"])
         await self._record(ev)
@@ -173,6 +176,14 @@ class EvaluatorAgent:
             "duration_s": round(time.time() - incident.created_at, 1),
             "arrival_verdicts": [e.verdict for e in arrivals],
         }
+        # Phase D: what the plan check predicted, next to what was observed (prediction error, proposal 16.2).
+        rec = self.planner.records.get(incident.id) if self.planner else None
+        if rec:
+            pred = rec["predicted"]
+            # Both arrival times count from the moment the dispatch is carried out, so they can be compared.
+            metrics["plan_check"] = {"chosen": rec["chosen_label"], "fallback": rec["fallback"],
+                                     "predicted_arrivals_s": pred.get("arrivals", {}),
+                                     "observed_arrivals_s": {e.subject.split()[-1]: e.metrics["actual_s"] for e in arrivals}}
         if not actions:
             verdict = "info"
         elif metrics["failed"] and not executed:

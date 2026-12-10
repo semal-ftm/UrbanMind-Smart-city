@@ -1,4 +1,4 @@
-"""FastAPI application: REST API + WebSocket for the UrbanMind-X agent backend (Phase C).
+"""FastAPI application: REST API + WebSocket for the UrbanMind-X agent backend (Phase D).
 
 Run from the backend folder:  python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 """
@@ -16,6 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import ValidationError
 
 from .adapters.threejs import ThreeJsAdapter
+from .adapters import sumo as sumo_adapter
 from .agents.coordinator import CoordinatorAgent
 from .agents.emergency import EmergencyAgent
 from .agents.energy import EnergyAgent
@@ -34,12 +35,15 @@ from .llm import LLMProvider
 from .memory import KINDS, MemoryHub
 from .models import CityStatic, IncidentRequest, Telemetry
 from .policy import RULES as POLICY_RULES
+from .rcca import RCCA, RccaPlanner
+from .shadow import MODEL as SHADOW_MODEL
+from . import bench
 from .runtime import AgentRuntime
 from .state import CityState, UnknownTarget
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("urbanmind")
-PROTOCOL_VERSION = 3
+PROTOCOL_VERSION = 4
 
 
 class Services:
@@ -68,9 +72,22 @@ class Services:
                                  incident=lambda i: self.incidents.incidents.get(i), on_incident_change=self.incidents.publish,
                                  energy=self.energy, knowledge=self.knowledge)
         self.executor.evaluator = self.evaluator
+        # Phase D: RCCA plan check inside the Coordinator, before the policy gate and the operator.
+        self.planner = RccaPlanner(self.state, self.runtime, self.memory.for_agent("coordinator"), self.routing, self.emergency,
+                                   self.energy, self.knowledge, incident=lambda i: self.incidents.incidents.get(i),
+                                   actions=lambda: list(self.executor.actions.values()))
+        if settings.planner_mode in ("rcca", "off"):
+            self.planner.mode = settings.planner_mode
+        self.coordinator.planner = self.planner
+        self.evaluator.planner = self.planner
+        self.bench = bench.BenchmarkJobs(settings.database_path.parent / "bench")
         self.incidents.executor = self.executor
         self.incidents.evaluator = self.evaluator
         self.tasks: set[asyncio.Task] = set()
+
+    @staticmethod
+    def adapter_sumo_status() -> dict[str, Any]:
+        return sumo_adapter.status()
 
     def spawn(self, coro) -> None:
         task = asyncio.create_task(coro)
@@ -85,6 +102,8 @@ class Services:
                 "approval_mode": self.executor.approval_mode,
                 "evaluations": [e.model_dump() for e in self.evaluator.evaluations.values()],
                 "knowledge": self.knowledge.stats(), "eta_calibration": self.routing.calibration,
+                "planner_mode": self.planner.mode, "plans": list(self.planner.records.values())[-20:],
+                "benchmark": self.bench.status(),
                 "recent": list(self.bus.recent)[-120:]}
 
 
@@ -101,7 +120,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         await app.state.svc.incidents.drain()
         app.state.svc.db.close()
 
-    app = FastAPI(title="UrbanMind-X agent backend", version="0.3.0-phaseC", lifespan=lifespan)
+    app = FastAPI(title="UrbanMind-X agent backend", version="0.4.0-phaseD", lifespan=lifespan)
     app.add_middleware(CORSMiddleware, allow_origins=list(settings.allowed_origins), allow_methods=["GET", "POST"],
                        allow_headers=["Content-Type"])
 
@@ -112,7 +131,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     @app.get("/api/health")
     async def health():
         s = svc()
-        return {"status": "ok", "phase": "C", "approval_mode": s.executor.approval_mode, "llm": s.llm.describe(), "city_loaded": s.state.loaded,
+        return {"status": "ok", "phase": "D", "approval_mode": s.executor.approval_mode, "planner_mode": s.planner.mode, "llm": s.llm.describe(), "city_loaded": s.state.loaded,
                 "state_version": s.state.version, "clients": len(s.bus.clients)}
 
     @app.get("/api/agents")
@@ -204,6 +223,46 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         return {"eta_calibration": s.routing.calibration,
                 "evaluations": [e.model_dump() for e in s.evaluator.evaluations.values() if not incident_id or e.incident_id == incident_id]}
 
+    # ---------- Phase D: RCCA plan check and benchmarks ----------
+    @app.get("/api/planner")
+    async def planner():
+        s = svc()
+        return {"mode": s.planner.mode, "rcca": RCCA, "shadow_model": SHADOW_MODEL, "shadow_eta_factor": s.planner.eta_factor,
+                "simulator": "built-in shadow model", "sumo": s.adapter_sumo_status()}
+
+    @app.post("/api/planner")
+    async def set_planner(mode: str = Body(..., embed=True)):
+        s = svc()
+        if mode not in ("rcca", "off"):
+            raise HTTPException(400, "mode must be rcca or off")
+        s.planner.mode = mode
+        await s.bus.publish("planner.mode", {"mode": mode})
+        return {"mode": mode}
+
+    @app.get("/api/plans/{incident_id}")
+    async def plan_record(incident_id: str):
+        rec = svc().planner.records.get(incident_id)
+        if not rec:
+            raise HTTPException(404, "No plan check for this incident")
+        return rec
+
+    @app.get("/api/benchmarks/latest")
+    async def bench_latest():
+        report = svc().bench.latest()
+        if not report:
+            raise HTTPException(404, "No benchmark has been run yet")
+        return report
+
+    @app.post("/api/benchmarks/run", status_code=202)
+    async def bench_run(seeds: int = Body(3, embed=True)):
+        s = svc()
+        if not 1 <= seeds <= 10:
+            raise HTTPException(400, "seeds must be 1-10")
+        started = s.bench.start(seeds, s.bus)
+        if not started:
+            raise HTTPException(409, "A benchmark is already running")
+        return s.bench.status()
+
     @app.get("/api/memory/{agent}")
     async def memory(agent: str, incident_id: Optional[str] = None):
         if agent not in SPECS:
@@ -291,6 +350,13 @@ async def _handle(s: Services, ws: WebSocket, raw: str) -> None:
                 return
             s.executor.approval_mode = mode
             await s.bus.publish("approval.mode", {"mode": mode})
+        elif kind == "planner.mode":
+            mode = data.get("mode")
+            if mode not in ("rcca", "off"):
+                await _reply(ws, "error", {"message": "Invalid planner mode", "for": kind}, ref)
+                return
+            s.planner.mode = mode
+            await s.bus.publish("planner.mode", {"mode": mode})
         elif kind == "ping":
             await _reply(ws, "pong", {"version": s.state.version}, ref)
         else:
