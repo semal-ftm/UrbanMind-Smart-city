@@ -1,4 +1,4 @@
-"""Coordinator Agent (deliberative, hierarchical), built as a LangGraph state graph.
+"""Coordinator Agent (hierarchical), built as a LangGraph state graph.
 
     vision_report -> assess -> (conditional fan-out to the required specialists only) -> collect -> plan_check -> summarize
 
@@ -20,6 +20,13 @@
   from one frozen snapshot with matched seeds, scored with the risk-aware loss, and only the chosen plan's actions go
   on to the policy gate and the operator. With the planner off, the adaptive plan goes ahead untested.
 - `summarize` builds a deterministic summary; if an LLM is configured it may rephrase the same facts.
+
+Phase E (adaptive hierarchical MAS): activation follows the course use cases - accident: Traffic, Emergency, Routing
+(+ Knowledge for serious accidents); fire: Emergency, Routing, Traffic (+ Energy and Knowledge when the building is
+in a power zone); outage: Energy, Knowledge (+ Traffic when signals are in the zone, + Emergency for hospitals);
+congestion: Traffic (+ Routing). Vision is always on; the Evaluator runs after actions complete or fail.
+After RCCA the Coordinator negotiates with the specialists: ACCEPT_PROPOSAL for kept actions, REJECT_PROPOSAL (with
+the reason) for dropped ones, and a counter-PROPOSE when the chosen plan changes an agent's proposal.
 """
 from __future__ import annotations
 
@@ -31,6 +38,7 @@ from langgraph.graph import END, START, StateGraph
 
 from ..llm import LLMProvider
 from ..memory import AgentMemory
+from ..reasoning import RuleEngine, coordinator_rules
 from ..runtime import AgentRuntime
 from ..state import CityState
 from .registry import SPECS
@@ -39,14 +47,15 @@ SPECIALISTS = ("traffic", "routing", "emergency", "energy", "knowledge", "evalua
 RESPONSE_TEAM = ("knowledge", "emergency", "routing", "traffic", "energy")   # run in this order inside `respond`
 
 BASE_RULES: dict[str, list[str]] = {
-    "road_accident": ["traffic", "routing", "emergency", "knowledge"],
-    "building_fire": ["emergency", "routing", "knowledge"],
+    "road_accident": ["traffic", "routing", "emergency"],
+    "building_fire": ["emergency", "routing", "traffic"],
     "power_outage": ["energy", "knowledge"],
     "traffic_congestion": ["traffic"],
 }
 CONDITIONAL_RULES = [
+    "road_accident with severity >= 4 -> knowledge (KEA: guidelines, previous incidents, safety rules)",
     "building_fire in a known power zone -> energy (isolate the burning building's supply safely)",
-    "building_fire with a nearest access road -> traffic (keep the access road clear)",
+    "building_fire in a known power zone or at a facility -> knowledge (safety rules R1/R3, at-risk inference)",
     "power_outage with signal junctions in the zone -> traffic (signals may go dark)",
     "power_outage with a hospital in the zone -> emergency (critical service at risk)",
     "traffic_congestion with severity >= 3 or telemetry showing congestion -> routing (diversions)",
@@ -95,6 +104,8 @@ class CoordinatorAgent:
         memory.set_rule("activation_rules", BASE_RULES)
         memory.set_rule("conditional_rules", CONDITIONAL_RULES)
         memory.set_rule("conflict_resolution", "one proposal per resource: highest priority, then highest utility")
+        self.rules = RuleEngine(coordinator_rules())
+        memory.set_rule("deductive_rules", [r.describe() for r in self.rules.rules])
         self.checkpointer = InMemorySaver()
         self.graph = self._build()
 
@@ -149,6 +160,10 @@ class CoordinatorAgent:
                 reasons.setdefault(agent, []).append(why)
         required = [a for a in SPECIALISTS if a in reasons]
         skipped = [a for a in SPECIALISTS if a not in reasons and a != "evaluator"]
+        await self.runtime.trace("coordinator", "deductive", f"Which agents does {inc['id']} need?",
+                                 [{"rule": f"activate {a}", "if": "; ".join(w), "then": f"activate({a})", "kind": "deductive"}
+                                  for a, w in reasons.items()], inc["id"],
+                                 {"activated": required, "not_needed": skipped, "always_on": ["vision"], "after_actions": ["evaluator"]})
         await self.runtime.message("coordinator", "all", "inform",
                                    f"Activating {', '.join(SPECS[a].title for a in required) or 'no specialists'}; "
                                    f"not needed: {', '.join(SPECS[a].title for a in skipped) or 'none'}. "
@@ -252,7 +267,41 @@ class CoordinatorAgent:
             await self.runtime.message("coordinator", "operator", "notice",
                                        f"The plan check failed ({type(exc).__name__}: {exc}); the agents' plan goes ahead untested.", inc["id"])
             return {}
+        await self._negotiate(inc, plan.get("selected", []), new)
         return {"plan": new, "working": {"coordinator": {**(s.get("working", {}).get("coordinator") or {}), "plan": new}}}
+
+    async def _negotiate(self, inc: dict[str, Any], before: list[dict[str, Any]], new: dict[str, Any]) -> None:
+        """Proposal / counter-proposal after RCCA: accept, reject (with the reason) or counter-propose, per agent."""
+        rec = new.get("rcca") or {}
+        key = lambda p: (p.get("type"), p.get("resource"))  # noqa: E731
+        kept = {key(p) for p in new.get("selected", [])}
+        old = {key(p) for p in before}
+        facts = {(p["id"], "violations", 0 if p.get("admissible") else 1) for p in rec.get("plans", [])}
+        derived, trace = self.rules.run(facts)
+        await self.runtime.trace("coordinator", "deductive", f"Which tested plans are allowed for {inc['id']}?", trace, inc["id"],
+                                 {"rejected_plans": sorted(c[0] for c in derived if c[1] == "rejected"), "chosen": rec.get("chosen")})
+        agents = sorted({p["agent"] for p in before} | {p["agent"] for p in new.get("selected", [])})
+        for agent in agents:
+            acc = [p for p in before if p["agent"] == agent and key(p) in kept]
+            rej = [p for p in before if p["agent"] == agent and key(p) not in kept]
+            counter = [p for p in new.get("selected", []) if p["agent"] == agent and key(p) not in old]
+            if acc:
+                await self.runtime.message("coordinator", agent, "report",
+                                           f"Accepted: {', '.join(p['type'].replace('_', ' ') + ' ' + p['resource'] for p in acc)}.", inc["id"],
+                                           {"accepted": [p["resource"] for p in acc], "plan": rec.get("chosen")},
+                                           performative="ACCEPT_PROPOSAL", mechanism="negotiation", priority=3)
+            if rej:
+                await self.runtime.message("coordinator", agent, "notice",
+                                           f"Rejected: {', '.join(p['type'].replace('_', ' ') + ' ' + p['resource'] for p in rej)} - the plan check chose "
+                                           f"\"{rec.get('chosen_label')}\", which scored better in the shadow simulation.", inc["id"],
+                                           {"rejected": [p["resource"] for p in rej], "plan": rec.get("chosen")},
+                                           performative="REJECT_PROPOSAL", mechanism="negotiation", priority=3,
+                                           evidence=[f"plan.compared:{inc['id']}"])
+            if counter:
+                await self.runtime.message("coordinator", agent, "propose",
+                                           f"Counter-proposal from the tested plan: {', '.join(p['type'].replace('_', ' ') + ' ' + p['resource'] for p in counter)}.",
+                                           inc["id"], {"counter": [p["resource"] for p in counter], "plan": rec.get("chosen")},
+                                           performative="PROPOSE", mechanism="negotiation", priority=3)
 
     async def _summarize(self, s: IncidentState) -> dict[str, Any]:
         inc, det = s["incident"], s["detection"]
@@ -302,9 +351,13 @@ class CoordinatorAgent:
                     rules: dict[str, list[str]]):
         for agent in rules.get(kind, []):
             yield agent, f"{kind.replace('_', ' ')} rule"
+        if kind == "road_accident" and severity >= 4:
+            yield "knowledge", "serious accident: guidelines, previous incidents and safety rules"
         if kind == "building_fire":
             if ctx["zone"]:
                 yield "energy", f"building is in power zone {ctx['zone']}"
+            if ctx["zone"] or ctx.get("facility_type"):
+                yield "knowledge", "power and facility safety rules apply (R1, R3, at-risk inference)"
             if ctx["access_road"]:
                 yield "traffic", f"access road {ctx['access_road']['road']} must stay clear"
         if kind == "power_outage":

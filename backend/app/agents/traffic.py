@@ -1,4 +1,4 @@
-"""Traffic Agent (utility-based).
+"""Traffic Agent (utility-based; deductive rules T1-T3; inductive congestion patterns).
 
 Reads live telemetry (vehicles per road, stopped vehicles, signal states) and proposes:
 
@@ -10,13 +10,20 @@ Reads live telemetry (vehicles per road, stopped vehicles, signal states) and pr
 - For congestion: extend green for the congested approach at the nearest signal junction.
 
 Everything is a proposal; the policy gate, the operator and the executor decide what happens.
+
+Phase E: before proposing a congestion action it runs the deductive rules T1 (density above threshold => congested)
+and T2 (congested road + controlling junction => adjust that signal) and publishes the trace; every assessment is
+also counted per road and hour, and a road congested in most observations of an hour is remembered as a recurrent
+congestion pattern (inductive, episodic memory `pattern:<road>:<hour>`).
 """
 from __future__ import annotations
 
 import math
+import time
 from typing import Any
 
 from ..memory import AgentMemory
+from ..reasoning import PatternCounter, RuleEngine, traffic_rules
 from ..runtime import AgentRuntime
 from ..state import CityState
 from .routing import RoutingAgent, heading_axis
@@ -31,6 +38,7 @@ RULES = {
     "unit_priority_weight": 1.0,
     "held_vehicle_weight": 0.15,   # cost per held cross-traffic vehicle per second of hold
     "max_closures_per_incident": 1,
+    "congestion_density_per_100m": 4.0,   # T1 threshold (vehicles per 100 m)
 }
 
 
@@ -41,6 +49,28 @@ class TrafficAgent:
         self.city, self.runtime, self.memory, self.routing = city, runtime, memory, routing
         memory.set_rule("traffic_rules", RULES)
         memory.set_rule("signal_utility", "priority x expected red wait saved - held cross traffic x hold x weight")
+        self.rules = RuleEngine(traffic_rules(RULES["congestion_density_per_100m"]))
+        memory.set_rule("deductive_rules", [r.describe() for r in self.rules.rules])
+        self.patterns = PatternCounter(store=memory.rule("congestion_counts", {}) or {})
+
+    def assess_congestion(self, road_id: int, junction: str | None) -> dict[str, Any]:
+        """Deductive T1/T2 over live density + inductive pattern counting. Returns the conclusions and the trace."""
+        load = self.city.road_load(road_id)
+        facts = {(f"road:{road_id}", "density", load["density_per_100m"])}
+        if junction:
+            facts.add((f"road:{road_id}", "controlled_by", junction))
+        if road_id in self.city.telemetry.closures:
+            facts.add((f"road:{road_id}", "blocked", True))
+        derived, trace = self.rules.run(facts)
+        congested = (f"road:{road_id}", "congested", True) in derived
+        key = f"{road_id}:{time.localtime().tm_hour:02d}"
+        seen = self.patterns.observe(key, congested)
+        self.memory.set_rule("congestion_counts", self.patterns.counts)
+        self.memory.observe(f"road:{road_id}", load, ttl_s=20)
+        if seen["pattern"]:
+            self.memory.episode(f"pattern:{key}", {"road": road_id, "hour": key.split(":")[1], **seen})
+        return {"load": load, "congested": congested, "adjust_signal": [c for c in derived if c[1] == "adjust_signal"],
+                "trace": trace, "pattern": seen}
 
     # ---------- helpers ----------
     def junction_near(self, x: float, z: float, radius: float) -> dict[str, Any] | None:
@@ -140,6 +170,14 @@ class TrafficAgent:
                 continue
             r = self.city.roads[loc["road_id"]]
             load = self.city.road_load(r.id)
+            near = self.junction_near(r.x2, r.z2, 80) or self.junction_near(r.x1, r.z1, 80)
+            a = await self.runtime.tool(self.name, "rules.T1_T2", {"road": r.id, "junction": near and near["id"]},
+                                        lambda: self.assess_congestion(r.id, near and near["id"]), iid)
+            await self.runtime.trace(self.name, "deductive", f"Is road {r.id} congested?",
+                                     a["trace"] or [{"rule": "T1", "if": "density > threshold", "then": "not satisfied",
+                                                     "binding": {"density": a["load"]["density_per_100m"]}}], iid,
+                                     {"congested": a["congested"], "recurrent_pattern": a["pattern"]["pattern"],
+                                      "pattern_counts": {k: a["pattern"][k] for k in ("obs", "hits")}})
             for sign, (x, z) in ((1, (r.x2, r.z2)), (-1, (r.x1, r.z1))):
                 j = self.junction_near(x, z, 80)
                 if not j or (r.one_way and r.one_way != sign):

@@ -1,4 +1,4 @@
-"""Evaluator Agent (feedback-based, adaptive).
+"""Evaluator Agent (learning agent: critic + learning element).
 
 Runs after execution, failure or timeout, and when an incident is closed. It compares what the agents predicted
 with what the browser simulation reported, writes an evaluation, and feeds what it learned back:
@@ -13,6 +13,14 @@ with what the browser simulation reported, writes an evaluation, and feeds what 
 Feedback: the ratio observed/predicted over the last arrivals becomes the Routing Agent's ETA calibration factor
 (median, needs at least 3 arrivals, kept between 0.6 and 2.0). It is stored in procedural memory so it survives
 restarts, and every change is announced to the Routing Agent as a message.
+
+Phase E learning (inductive, bounded):
+- junction delays: a late arrival's extra time is shared among the signal junctions on the route; the Routing Agent
+  keeps a bounded moving average per junction and adds it to route costs (JunctionDelayLearner);
+- plan memory: every closed incident is stored as a successful or failed plan (episodic `plan:<incident>`), and
+  verified evaluations are added to the KEA's repository as previous incidents;
+- RCCA feedback: the shadow prediction is compared with the observed arrival (planner.observe_arrival).
+Messages use CONFIRM (prediction held), FAILURE (action failed / unit late) and INFORM (parameter changed).
 """
 from __future__ import annotations
 
@@ -47,6 +55,9 @@ class EvaluatorAgent:
         self._arrived: set[tuple[str, str]] = set()
         self._watch: dict[tuple[str, str], asyncio.Task] = {}
         self.planner = None   # Phase D: the RCCA planner, told about arrivals so its shadow travel times learn
+        self.route_of = None  # Phase E: (incident, unit) -> executed route params, set by the app
+        self.on_verified = None  # Phase E: callback(evaluation dict) -> adds verified incidents to the KEA repository
+        self.sim_clock = None  # () -> simulation seconds, or None while telemetry is stale; set by the app
         memory.set_rule("evaluation_rules", {k: v for k, v in RULES.items()})
         samples = memory.rule("eta_ratio_samples", []) or []
         self.routing.calibration = self._factor(samples)
@@ -60,10 +71,17 @@ class EvaluatorAgent:
         await self.bus.publish("evaluation.created", {"evaluation": ev.model_dump()}, ev.incident_id)
         if ev.verified:
             self.memory.episode(f"verified:{ev.incident_id}:{ev.trigger}:{ev.subject}", ev.model_dump())
+            if self.on_verified:
+                try:
+                    self.on_verified(ev.model_dump())
+                except Exception:  # the repository update must never block an evaluation
+                    pass
         else:
             self.memory.episode(f"evaluation:{ev.incident_id}:{ev.trigger}:{ev.subject}", ev.model_dump())
+        perf = "FAILURE" if ev.verdict in ("failed", "poor") else "CONFIRM" if ev.verdict in ("good", "acceptable") else "INFORM"
         await self.runtime.message(self.name, recipient, "report", self._text(ev), ev.incident_id,
-                                   {"evaluation": ev.id, "verdict": ev.verdict, "metrics": ev.metrics, "verified": ev.verified})
+                                   {"evaluation": ev.id, "verdict": ev.verdict, "metrics": ev.metrics, "verified": ev.verified},
+                                   performative=perf, priority=4 if perf == "FAILURE" else 2, evidence=[ev.id])
         return ev
 
     @staticmethod
@@ -127,8 +145,25 @@ class EvaluatorAgent:
         base = raw_predicted_s or predicted_s
         if base > 0:
             await self._calibrate(actual_s / base, incident_id)
+        await self._learn_junctions(incident_id, unit, base, actual_s)
         await self.runtime.status(self.name, "completed", "Arrival evaluated", summary=self._text(ev), incident_id=incident_id)
         return ev
+
+    async def _learn_junctions(self, incident_id: str, unit: str, predicted_s: float, actual_s: float) -> None:
+        """Inductive learning: attribute a late arrival to the signal junctions on the executed route."""
+        route = self.route_of(incident_id, unit) if self.route_of else None
+        if not route or not route.get("nodes"):
+            return
+        learned = self.routing.learn_junction_delay(route["nodes"], predicted_s, actual_s)
+        if not learned:
+            return
+        self.memory.episode(f"junction_learning:{incident_id}:{unit}", {"incident": incident_id, "unit": unit, "learned": learned})
+        changed = [l for l in learned if l["penalty_s"] > 0]
+        await self.runtime.message(self.name, "routing", "inform",
+                                   ("Learned junction delays: " + ", ".join(f"{l['junction']} +{l['penalty_s']:.1f} s ({l['samples']} samples)" for l in changed))
+                                   if changed else f"Junction delay samples recorded for {', '.join(l['junction'] for l in learned)} "
+                                                   "(a penalty is used only after 2 samples).",
+                                   incident_id, {"learned": learned}, evidence=[f"arrival:{incident_id}:{unit}"])
 
     def watch(self, incident_id: str, unit: str, label: str, predicted_s: float) -> None:
         """Start a timeout check for a dispatched unit."""
@@ -140,7 +175,20 @@ class EvaluatorAgent:
 
         async def check() -> None:
             start = time.time()
-            await asyncio.sleep(wait)
+            if self.sim_clock is None:
+                await asyncio.sleep(wait)
+            else:
+                # Count simulation seconds, so a sped-up, slowed or paused simulation is judged in its own time.
+                # While no fresh telemetry arrives (tab closed), wall-clock seconds count instead.
+                elapsed, last = 0.0, self.sim_clock()
+                while elapsed < wait and key not in self._arrived:
+                    await asyncio.sleep(min(2.0, max(0.05, wait - elapsed)))
+                    now = self.sim_clock()
+                    if now is not None and last is not None and now >= last:
+                        elapsed += now - last
+                    else:
+                        elapsed += 2.0
+                    last = now
             if key in self._arrived:
                 return
             ev = Evaluation(id=self.bus.next_id("EVAL"), incident_id=incident_id, trigger="timeout", subject=f"{label} {unit}",
@@ -202,5 +250,10 @@ class EvaluatorAgent:
                         observed={"statuses": {a.id: a.status for a in actions}}, metrics=metrics, verdict=verdict,
                         verified=bool(executed), notes=notes)
         await self._record(ev)
+        # Plan memory: successful and failed plans, for future reference (long-term, episodic).
+        self.memory.episode(f"plan:{incident.id}", {"incident": incident.id, "type": incident.type, "location": incident.location.name,
+                                                    "outcome": "success" if verdict == "good" else "failure" if verdict == "failed" else verdict,
+                                                    "plan": (rec or {}).get("chosen_label") if rec else None,
+                                                    "actions": [f"{a.type}:{a.status}" for a in actions], "metrics": {k: metrics[k] for k in ("executed", "failed", "arrivals")}})
         await self.runtime.status(self.name, "completed", "Response evaluated", summary=self._text(ev), incident_id=incident.id)
         return ev

@@ -51,3 +51,14 @@ class LLMProvider:
         )
         text = (response.choices[0].message.content or "").strip()
         return text or None
+
+    async def complete(self, system: str, user: str, max_tokens: int = 260) -> Optional[str]:
+        """Free-form completion with a caller-supplied system prompt (used by the KEA for grounded answers)."""
+        if not self._client:
+            return None
+        response = await self._client.chat.completions.create(
+            model=self.model, temperature=0.1, max_tokens=max_tokens,
+            messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+        )
+        text = (response.choices[0].message.content or "").strip()
+        return text or None

@@ -29,16 +29,21 @@ function responseExecute(a){
   if(a.type==='backup_power')return responseBackup(a);
   if(a.type==='backfeed_zone')return responseBackfeed(a);
   if(a.type==='isolate_power')return responseIsolate(a);
+  if(a.type==='signal_split')return responseSplit(a);
   return {ok:false,detail:'unknown action type '+a.type};
  }catch(err){return {ok:false,detail:err.message};}
 }
+
+// Simulation seconds (the signal clock advances with the simulation speed). Mission and hold timers use it, so a
+// faster simulation also shortens how long a unit takes in real time, while its travel time stays comparable with the ETA.
+function responseNow(){return typeof signalClock==='number'?signalClock:performance.now()/1000;}
 
 // ---------- units ----------
 function responseDispatch(a){
  const v=responseVehicle(a.unit);
  if(!v||v.stored)return {ok:false,detail:'unit '+a.unit+' is not in the simulation'};
  const m={incident:a.incident,unit:a.unit,service:a.service,steps:a.steps.map(s=>({road:+s.road,sign:+s.sign})),idx:0,dest:a.dest,
-  eta:a.eta_s,t0:performance.now()/1000,arrived:false};
+  eta:a.eta_s,t0:responseNow(),arrived:false};
  if(v.mission&&v.mission.incident!==a.incident)return {ok:false,detail:a.unit+' is already on '+v.mission.incident};
  response.missions.set(a.unit,m);v.mission=m;
  const on=responseSync(v,m);
@@ -79,14 +84,31 @@ function missionGap(v){
  if(v.road.index!==last.road||v.sign!==last.sign)return Infinity;
  return Math.max(0,missionDestPos(m)-v.t*v.road.len-4);
 }
+// An emergency unit with lights and siren passes vehicles that are stopped in an incident queue, and on the last
+// roads before the scene it passes any stopped vehicle (traffic stuck behind a crash or a jam pulls aside).
+function missionPasses(v,b){
+ const m=v.mission;if(!m||m.arrived||(b.velocity||0)>.8||b.mission)return false;
+ return !!b.queueOf||m.idx>=m.steps.length-3;
+}
+function missionFinalStretch(v){const m=v.mission;return !!(m&&!m.arrived&&m.idx>=m.steps.length-3);}
 function responseClosed(r,v){return response.closures.has(r.index)&&!(v&&v.mission&&v.mission.steps.some(s=>s.road===r.index));}
 
 // ---------- signals ----------
+// Swarm controllers (backend): change one junction's north-south green inside the safe 10-26 s band.
+function responseSplit(a){
+ const j=junctions.find(j=>j.id===a.junction);
+ if(!j)return {ok:false,detail:'junction '+a.junction+' is not in the simulation'};
+ const g=+a.ns_green;
+ if(!(g>=10&&g<=26))return {ok:false,detail:'green '+a.ns_green+' s is outside the safe band 10-26 s'};
+ if(j.mode!=='auto')return {ok:false,detail:a.junction+' is under '+j.mode+' control; swarm change refused'};
+ j.split=Math.round(g*10)/10;
+ return {ok:true,detail:'north-south green '+j.split+' s, east-west '+(36-j.split).toFixed(1)+' s'};
+}
 function responseHold(a){
  const j=junctions.find(j=>j.id===a.junction);
  if(!j)return {ok:false,detail:'junction '+a.junction+' is not in the simulation'};
  if(typeof signalHeads!=='undefined'&&!signalHeads.some(h=>h.j===j&&h.axis===a.axis))return {ok:false,detail:'no '+a.axis+' approach at '+a.junction};
- response.holds.push({id:a.action_id,incident:a.incident,j,axis:a.axis,unit:a.unit,hold:a.hold_s,state:'waiting',t0:performance.now()/1000,minD:Infinity});
+ response.holds.push({id:a.action_id,incident:a.incident,j,axis:a.axis,unit:a.unit,hold:a.hold_s,state:'waiting',t0:responseNow(),minD:Infinity});
  return {ok:true,detail:a.unit?'green on '+a.axis+' when '+a.unit+' approaches':'green on '+a.axis+' for '+a.hold_s+' s'};
 }
 function responseRestore(h){if(h.state!=='done'&&h.j.mode==='priority'){h.j.mode=h.prevMode||'auto';}h.state='done';}
@@ -137,7 +159,7 @@ function responseClosureList(){return [...response.closures.keys()];}
 function responseDraw(out){
  const P=response.power;
  if(!response.missions.size&&!response.closures.size&&!response.holds.length&&!P.faults.size&&!P.backup.size&&!P.isolated.size)return;
- const now=performance.now()/1000,T=now;
+ const now=responseNow(),T=performance.now()/1000;
  responsePowerDraw(out,T);
  responseStepHolds(now);
  for(const m of response.missions.values()){
@@ -149,7 +171,7 @@ function responseDraw(out){
    if(on&&m.idx===m.steps.length-1&&v.road.index===last.road){
     const gap=missionDestPos(m)-v.t*v.road.len;
     if(gap<12||(gap<45&&v.velocity<.6)){m.arrived=true;m.arrivedAt=now;
-     agentSend('unit.event',{unit:m.unit,incident:m.incident,event:'arrived',road:v.road.index,t:+v.t.toFixed(4)});}
+     agentSend('unit.event',{unit:m.unit,incident:m.incident,event:'arrived',road:v.road.index,t:+v.t.toFixed(4),sim_s:+(now-m.t0).toFixed(1)});}
    }
    if(on)responseRouteLine(out,v,m,T);
   }

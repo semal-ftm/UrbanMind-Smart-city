@@ -4,16 +4,47 @@
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
 @prefix xsd:  <http://www.w3.org/2001/XMLSchema#> .
 
-# UrbanMind-X city ontology (Phase C).
-# The classes and safety rules below are fixed. The Knowledge Agent adds the instances (facilities, power zones,
-# tie lines, signal junctions, incidents) from the live city state the browser simulation sends.
+# UrbanMind-X city ontology (Phase C, extended in Phase E).
+# The classes, properties, axioms and safety rules below are fixed (the T-Box). The Knowledge Agent adds the
+# instances (the A-Box: facilities, power zones, tie lines, junctions, roads involved in incidents, incidents,
+# dispatched units, observations) from the live city state the browser simulation sends.
+# Documentation: docs/ONTOLOGY.md. Reasoning: OWL 2 RL (owlrl) + SPARQL inference rules (app/agents/knowledge.py).
 
 um:Ontology a owl:Ontology ;
     rdfs:label "UrbanMind-X smart-city ontology" ;
-    rdfs:comment "Facilities, power supply, traffic control, incidents, response actions and safety rules." .
+    owl:versionInfo "2.0 (Phase E)" ;
+    rdfs:comment "City, roads, intersections, signals, vehicles, buildings, facilities, power supply, incidents, agents, observations, response actions and safety rules." .
+
+# ---------- City and transport network ----------
+um:City a owl:Class ; rdfs:label "City" ; rdfs:comment "The simulated city (one individual: id:city/lahore)." .
+um:Road a owl:Class ; rdfs:label "Road" ; rdfs:comment "A road segment of the simulated network between two intersections." .
+um:Intersection a owl:Class ; rdfs:label "Intersection" ; rdfs:comment "A node of the road network where road segments meet." .
+um:SignalJunction a owl:Class ; rdfs:subClassOf um:Intersection ; rdfs:label "Signalised intersection" .
+um:TrafficSignal a owl:Class ; rdfs:label "Traffic signal" ; rdfs:comment "The signal controller of one signalised intersection." .
+um:Road owl:disjointWith um:Intersection .
+
+# ---------- Vehicles ----------
+um:Vehicle a owl:Class ; rdfs:label "Vehicle" .
+um:EmergencyVehicle a owl:Class ; rdfs:subClassOf um:Vehicle .
+um:Ambulance a owl:Class ; rdfs:subClassOf um:EmergencyVehicle ; rdfs:label "Ambulance" .
+um:FireTruck a owl:Class ; rdfs:subClassOf um:EmergencyVehicle ; rdfs:label "Fire truck" .
+um:PoliceCar a owl:Class ; rdfs:subClassOf um:EmergencyVehicle .
+um:Ambulance owl:disjointWith um:FireTruck .
+
+# ---------- Agents and observations ----------
+um:Agent a owl:Class ; rdfs:label "Agent" ; rdfs:comment "A software agent of the UrbanMind-X multi-agent system." .
+um:ModelBasedReflexAgent a owl:Class ; rdfs:subClassOf um:Agent .
+um:SimpleReflexAgent a owl:Class ; rdfs:subClassOf um:Agent .
+um:GoalBasedAgent a owl:Class ; rdfs:subClassOf um:Agent .
+um:UtilityBasedAgent a owl:Class ; rdfs:subClassOf um:Agent .
+um:LearningAgent a owl:Class ; rdfs:subClassOf um:Agent .
+um:HierarchicalAgent a owl:Class ; rdfs:subClassOf um:Agent .
+um:KnowledgeEnhancedAgent a owl:Class ; rdfs:subClassOf um:Agent .
+um:Observation a owl:Class ; rdfs:label "Observation" ; rdfs:comment "A percept (simulated report, telemetry reading or symptom) about a place." .
 
 # ---------- Places ----------
-um:Facility a owl:Class ; rdfs:label "Facility" .
+um:Building a owl:Class ; rdfs:label "Building" .
+um:Facility a owl:Class ; rdfs:subClassOf um:Building ; rdfs:label "Facility" .
 um:CriticalFacility a owl:Class ; rdfs:subClassOf um:Facility ;
     rdfs:comment "A facility whose loss of power endangers life; it must be protected first." .
 um:EmergencyBase a owl:Class ; rdfs:subClassOf um:Facility ; rdfs:comment "A base that emergency units start from." .
@@ -23,19 +54,31 @@ um:PoliceStation a owl:Class ; rdfs:subClassOf um:EmergencyBase .
 um:Substation a owl:Class ; rdfs:subClassOf um:Facility ; rdfs:comment "Supplies one power zone." .
 um:School a owl:Class ; rdfs:subClassOf um:Facility .
 um:TransportHub a owl:Class ; rdfs:subClassOf um:Facility .
-um:Building a owl:Class ; rdfs:label "Building" .
+um:Hospital owl:disjointWith um:Substation .
+um:FireStation owl:disjointWith um:Hospital .
 
 um:PowerZone a owl:Class ; rdfs:comment "The area supplied by one substation." .
 um:TieLine a owl:Class ; rdfs:comment "A normally-open link between two neighbouring zones; closing it lets one substation back-feed the other zone." .
-um:SignalJunction a owl:Class .
 
 # ---------- Incidents ----------
 um:Incident a owl:Class .
 um:RoadAccident a owl:Class ; rdfs:subClassOf um:Incident .
-um:BuildingFire a owl:Class ; rdfs:subClassOf um:Incident .
+um:FireIncident a owl:Class ; rdfs:subClassOf um:Incident ; rdfs:label "Fire incident" .
+um:BuildingFire a owl:Class ; rdfs:subClassOf um:FireIncident .
 um:PowerOutage a owl:Class ; rdfs:subClassOf um:Incident .
 um:TrafficCongestion a owl:Class ; rdfs:subClassOf um:Incident .
 um:CompoundEmergency a owl:Class ; rdfs:subClassOf um:Incident .
+
+# Defined classes (filled by OWL-RL inference, never asserted by hand).
+um:AtRiskFacility a owl:Class ; rdfs:label "Facility at risk" ;
+    rdfs:comment "A facility endangered by at least one incident (it is supplied by a zone the incident affects, or the incident is at it)." ;
+    owl:equivalentClass [ a owl:Restriction ; owl:onProperty um:endangeredBy ; owl:someValuesFrom um:Incident ] .
+um:CriticalFacilityAtRisk a owl:Class ; rdfs:subClassOf um:AtRiskFacility ; rdfs:label "Critical facility at risk" ;
+    owl:equivalentClass [ a owl:Class ; owl:intersectionOf ( um:CriticalFacility um:AtRiskFacility ) ] .
+um:BlockedRoad a owl:Class ; rdfs:subClassOf um:Road ; rdfs:label "Blocked road" ;
+    owl:equivalentClass [ a owl:Restriction ; owl:onProperty um:blockedBy ; owl:someValuesFrom um:Incident ] .
+um:DarkZone a owl:Class ; rdfs:subClassOf um:PowerZone ; rdfs:label "Zone without power" ;
+    owl:equivalentClass [ a owl:Restriction ; owl:onProperty um:powered ; owl:hasValue false ] .
 
 # ---------- Response actions ----------
 um:ResponseAction a owl:Class .
@@ -60,6 +103,37 @@ um:affectsZone a owl:ObjectProperty ; rdfs:domain um:Incident ; rdfs:range um:Po
 um:atFacility a owl:ObjectProperty ; rdfs:domain um:Incident ; rdfs:range um:Facility .
 um:hasComponent a owl:ObjectProperty ; rdfs:domain um:CompoundEmergency ; rdfs:range um:Incident .
 um:severity a owl:DatatypeProperty ; rdfs:range xsd:integer .
+
+# Knowledge-graph relations (Phase E). Upper-case names in the monitor: CONNECTS_TO, LOCATED_AT, BLOCKS, SUPPLIES,
+# DEPENDS_ON, AFFECTS, REQUIRES, RESPONDS_TO.
+um:connectsTo a owl:ObjectProperty, owl:SymmetricProperty ; rdfs:label "CONNECTS_TO" ;
+    rdfs:comment "A road connects to an intersection (and back)." .
+um:locatedAt a owl:ObjectProperty ; rdfs:label "LOCATED_AT" ; rdfs:comment "Where a thing is (an incident at a road / building / zone, a signal at an intersection)." .
+um:blocks a owl:ObjectProperty ; rdfs:label "BLOCKS" ; rdfs:domain um:Incident ; rdfs:range um:Road .
+um:blockedBy a owl:ObjectProperty ; owl:inverseOf um:blocks .
+um:supplies a owl:ObjectProperty ; rdfs:label "SUPPLIES" ; rdfs:domain um:PowerZone ; rdfs:range um:Building .
+um:dependsOn a owl:ObjectProperty ; rdfs:label "DEPENDS_ON" ; owl:inverseOf um:supplies .
+um:affects a owl:ObjectProperty ; rdfs:label "AFFECTS" ; rdfs:domain um:Incident .
+um:affectsZone rdfs:subPropertyOf um:affects .
+um:requires a owl:ObjectProperty ; rdfs:label "REQUIRES" ; rdfs:domain um:Incident ;
+    rdfs:comment "An incident requires a kind of response (a ResponseAction class or a unit class)." .
+um:respondsTo a owl:ObjectProperty ; rdfs:label "RESPONDS_TO" ; rdfs:domain um:EmergencyVehicle ; rdfs:range um:Incident .
+um:controls a owl:ObjectProperty ; rdfs:domain um:TrafficSignal ; rdfs:range um:Intersection .
+um:observedAt a owl:ObjectProperty ; rdfs:domain um:Observation .
+um:explains a owl:ObjectProperty ; rdfs:domain um:Incident ; rdfs:range um:Observation .
+um:partOf a owl:ObjectProperty, owl:TransitiveProperty .
+um:hasAgentType a owl:ObjectProperty ; rdfs:domain um:Agent .
+um:powered a owl:DatatypeProperty, owl:FunctionalProperty ; rdfs:domain um:PowerZone ; rdfs:range xsd:boolean .
+um:congestion a owl:DatatypeProperty ; rdfs:domain um:Road ; rdfs:range xsd:decimal ; rdfs:comment "Vehicles per 100 m, from telemetry." .
+um:status a owl:DatatypeProperty .
+
+# Inference axioms: endangers = affectsZone o supplies (an incident in a zone endangers what that zone supplies);
+# an incident at a facility endangers it too.
+um:endangers a owl:ObjectProperty ; rdfs:domain um:Incident ;
+    owl:propertyChainAxiom ( um:affectsZone um:supplies ) .
+um:atFacility rdfs:subPropertyOf um:endangers .
+um:endangeredBy a owl:ObjectProperty ; owl:inverseOf um:endangers .
+um:servedBy a owl:FunctionalProperty .
 
 um:SafetyRule a owl:Class .
 um:appliesTo a owl:ObjectProperty ; rdfs:domain um:SafetyRule .

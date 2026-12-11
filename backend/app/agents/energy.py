@@ -21,6 +21,7 @@ import asyncio
 from typing import Any, Optional
 
 from ..memory import AgentMemory
+from ..reasoning import RuleEngine, energy_rules
 from ..runtime import AgentRuntime
 from ..state import CityState
 from .knowledge import KnowledgeAgent
@@ -43,6 +44,34 @@ class EnergyAgent:
         memory.set_rule("safety_rules", ["R1 isolate before water", "R2 hospitals on backup in an outage",
                                          "R3 backup before isolating a hospital", "R4 restore through a tie line",
                                          "R9 substations are not isolated by agents"])
+        self.rules = RuleEngine(energy_rules())
+        memory.set_rule("deductive_rules", [r.describe() for r in self.rules.rules])
+
+    def model_facts(self, incident: dict[str, Any], facts: dict[str, Any]) -> set:
+        """The agent's internal model of the grid as facts: zone power, what is in each zone, backups, requests."""
+        out: set = set()
+        for zone, zf in (facts.get("zones") or {}).items():
+            st = self.zone_state(zone)
+            out.add((zone, "powered", bool(st.get("powered", True)) and not st.get("faulted")))
+            for c in zf.get("critical", []):
+                out.add((c["facility"], "in_zone", zone))
+                if "Hospital" in str(c.get("kind")):
+                    out.add((c["facility"], "is_hospital", True))
+                    out.add((c["facility"], "protected", True))
+                if self.on_backup(c["facility"]):
+                    out.add((c["facility"], "on_backup", True))
+            for j in zf.get("junctions", []):
+                out.add((j, "junction_in_zone", zone))
+        for comp in incident.get("components") or [{"type": incident["type"], "location": incident["location"]}]:
+            loc = comp["location"]
+            if comp["type"] == "building_fire" and loc.get("kind") == "building":
+                out.add((loc["id"], "isolation_requested", True))
+                f = self.city.facilities.get(loc["id"])
+                if f and f.type == "hospital":
+                    out.add((loc["id"], "protected", True))
+                if self.on_backup(loc["id"]):
+                    out.add((loc["id"], "on_backup", True))
+        return out
 
     # ---------- live state ----------
     def zone_state(self, zone: str) -> dict[str, Any]:
@@ -71,6 +100,10 @@ class EnergyAgent:
         if facts is None:   # the Knowledge Agent did not run: ask the graph directly, still through recorded tool calls
             facts = await self.runtime.tool(self.name, "kg.sparql", {"queries": ["facts"]}, lambda: self.knowledge.facts(incident), iid)
         rules = {r["rule"] for r in facts.get("rules", [])}
+        model = self.model_facts(incident, facts)
+        derived, trace = self.rules.run(model)
+        await self.runtime.trace(self.name, "deductive", f"Grid rules for {iid}", trace, iid,
+                                 {"conclusions": sorted([list(map(str, c)) for c in derived])[:20], "model_facts": len(model)})
         for comp in components:
             loc = comp["location"]
             if comp["type"] == "power_outage" and loc.get("zone"):

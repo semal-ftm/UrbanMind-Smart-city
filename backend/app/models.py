@@ -93,6 +93,7 @@ class SignalState(BaseModel):
     id: str
     phase: str
     mode: str = "auto"
+    split: Optional[float] = None    # north-south green seconds the browser runs (swarm controllers may change it)
 
 
 class ZonePower(BaseModel):
@@ -132,6 +133,17 @@ class IncidentRequest(BaseModel):
     target: Target
     severity: int = Field(3, ge=1, le=5)
     note: Optional[str] = Field(None, max_length=280)
+
+
+Cue = Literal["smoke", "heat", "collision_sound", "stopped_traffic", "slow_traffic", "dark_signals", "dark_buildings"]
+
+
+class SymptomReport(BaseModel):
+    """Phase E: symptoms seen at a place, without saying what the incident is. The Vision Agent explains them by
+    abduction and creates an incident only if the best explanation is confident and verified."""
+    target: Target
+    cues: list[Cue] = Field(..., min_length=1, max_length=7)
+    severity: int = Field(3, ge=1, le=5)
 
 
 class Location(BaseModel):
@@ -194,7 +206,17 @@ class AgentInfo(BaseModel):
     updated_at: float = Field(default_factory=now)
 
 
+Performative = Literal["INFORM", "REQUEST", "ALERT", "QUERY", "PROPOSE", "ACCEPT_PROPOSAL", "REJECT_PROPOSAL", "CONFIRM", "FAILURE"]
+Mechanism = Literal["direct", "request_response", "publish_subscribe", "coordinator_mediated", "shared_knowledge", "negotiation"]
+# Older `kind` values (kept so the existing monitor keeps working) mapped to the course performatives.
+KIND_PERFORMATIVE = {"inform": "INFORM", "request": "REQUEST", "delegate": "REQUEST", "report": "INFORM", "notice": "ALERT",
+                     "propose": "PROPOSE"}
+
+
 class AgentMessage(BaseModel):
+    """One structured agent message (FIPA-ACL style). `kind` is the older display category; `performative` is the
+    speech act. Every message carries the incident, a priority, the evidence it is based on and the city state
+    version it was written against, so a receiver can tell whether it is out of date."""
     id: str
     incident_id: Optional[str]
     sender: str
@@ -203,6 +225,13 @@ class AgentMessage(BaseModel):
     content: str
     data: dict[str, Any] = Field(default_factory=dict)
     ts: float = Field(default_factory=now)
+    performative: Performative = "INFORM"
+    mechanism: Mechanism = "direct"
+    topic: Optional[str] = None
+    priority: int = Field(3, ge=1, le=5)
+    evidence: list[str] = Field(default_factory=list)
+    state_version: int = 0
+    in_reply_to: Optional[str] = None
 
 
 class ToolCall(BaseModel):

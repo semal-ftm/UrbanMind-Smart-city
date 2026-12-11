@@ -220,4 +220,7 @@ const run=(win,code)=>new Function('document','window','location','requestAnimat
 run({addEventListener(){},devicePixelRatio:1},tests);
 const osm={elements:[{tags:{highway:'primary'},geometry:[{lat:31.577,lon:74.320},{lat:31.577,lon:74.328}]},{tags:{building:'yes'},geometry:[{lat:31.576,lon:74.323},{lat:31.576,lon:74.3232},{lat:31.5762,lon:74.3232},{lat:31.5762,lon:74.323},{lat:31.576,lon:74.323}]}]};
 run({addEventListener(){},devicePixelRatio:1,__OSM__:osm},"assert(roads.length&&footprints.length);preset('city');camera();renderer.render();console.log('OSM fixture passed');");
+// Every local script that index.html loads must be served by server.mjs (it only serves a fixed list of files).
+{const server=read('server.mjs'),served=new Set([...server.matchAll(/'([a-z]+)'/g)].map(m=>m[1]));
+ for(const m of html.matchAll(/<script src="([a-z]+)\.js"><\/script>/g))assert.ok(served.has(m[1]),'server.mjs does not serve '+m[1]+'.js');}
 console.log('Lahore city regression checks passed.');

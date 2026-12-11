@@ -84,6 +84,18 @@ class Database:
                                       (agent, kind, limit)).fetchall()
         return [{"key": r["key"], "value": json.loads(r["value"]), "ts": r["ts"]} for r in rows]
 
+    def fact_with_time(self, agent: str, kind: str, key: str) -> Optional[tuple[Any, float]]:
+        with self._lock:
+            row = self._conn.execute("SELECT value,ts FROM memory WHERE agent=? AND kind=? AND key=?",
+                                     (agent, kind, key)).fetchone()
+        return (json.loads(row["value"]), row["ts"]) if row else None
+
+    def recall_prefix(self, agent: str, kind: str, prefix: str, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT key,value,ts FROM memory WHERE agent=? AND kind=? AND key LIKE ? ORDER BY id DESC LIMIT ?",
+                                      (agent, kind, prefix + "%", limit)).fetchall()
+        return [{"key": r["key"], "value": json.loads(r["value"]), "ts": r["ts"]} for r in rows]
+
     def fact(self, agent: str, kind: str, key: str) -> Any:
         with self._lock:
             row = self._conn.execute("SELECT value FROM memory WHERE agent=? AND kind=? AND key=?",

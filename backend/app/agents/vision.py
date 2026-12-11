@@ -1,4 +1,4 @@
-"""Vision Agent (reactive, learning-based).
+"""Vision Agent (model-based reflex; abductive explanation of symptoms).
 
 Phase A inputs are *simulated observations*: an operator injects an event for a real building, road or power
 zone, and every observation and detection is labelled `simulated`. The agent:
@@ -10,6 +10,12 @@ zone, and every observation and detection is labelled `simulated`. The agent:
 - suppresses duplicate alerts for an incident that is already active at the same place.
 
 `CctvSource` is the interface a future OpenCV detector will implement; it is not used in Phase A.
+
+Phase E: the agent is model-based reflex: condition-action rules (V2: >= 3 stopped vehicles => suspect a blockage)
+applied to an internal model (each road's learned baseline). It also explains *symptoms* by abduction: given cues
+such as smoke, stopped traffic or dark signals at a place, it ranks the incidents that would explain them
+(reasoning.Abducer), verifies the cues the simulator can check (traffic on the road, power of the zone), and only
+then confirms an incident; otherwise it asks for more information (rule V1).
 """
 from __future__ import annotations
 
@@ -18,7 +24,8 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional, Protocol
 
 from ..memory import AgentMemory
-from ..models import Incident, Observation
+from ..models import Incident, Location, Observation
+from ..reasoning import Abducer, RuleEngine, vision_rules
 from ..state import CityState
 
 DEFAULT_RULES = {
@@ -101,6 +108,58 @@ class VisionAgent:
         for key, value in DEFAULT_RULES.items():
             if memory.rule(key) is None:
                 memory.set_rule(key, value)
+        self.abducer = Abducer(min_posterior=0.6, min_margin=0.2)
+        self.rule_engine = RuleEngine(vision_rules(self.abducer.min_posterior))
+        self.power_state = None   # set by the app: zone -> {"powered": bool, ...} (Energy Agent's live view)
+        memory.set_rule("deductive_rules", [r.describe() for r in self.rule_engine.rules])
+
+    # ---------- abduction (Phase E) ----------
+    @staticmethod
+    def candidates(loc: Location) -> list[str]:
+        """Which incidents could be at this place at all (an accident needs a road, an outage a power zone...)."""
+        out = []
+        if loc.kind == "building":
+            out.append("building_fire")
+        if loc.road_id is not None:
+            out += ["road_accident", "traffic_congestion"]
+        if loc.zone:
+            out.append("power_outage")
+        return out
+
+    def verify_cue(self, cue: str, loc: Location) -> Optional[bool]:
+        """True / False when the simulator can confirm or contradict the cue; None when it cannot be checked."""
+        if cue in ("stopped_traffic", "slow_traffic"):
+            if loc.road_id is None:
+                return None
+            ev = self.road_evidence(loc.road_id)
+            if ev["vehicles"] < 2:
+                return None
+            if cue == "stopped_traffic":
+                return ev["stopped"] >= 2
+            return ev["mean_speed_mps"] is not None and ev["mean_speed_mps"] <= self.rules()["congestion_max_mean_speed_mps"]
+        if cue in ("dark_signals", "dark_buildings"):
+            if not loc.zone or self.power_state is None:
+                return None
+            st = self.power_state(loc.zone)
+            return None if st is None else not bool(st.get("powered", True))
+        return None   # smoke, heat, collision sounds: no sensor in the simulation (CctvSource would check them)
+
+    def abduce(self, cues: list[str], loc: Location) -> dict[str, Any]:
+        result = self.abducer.explain(cues, lambda c: self.verify_cue(c, loc), self.candidates(loc))
+        best = result["best"]
+        facts = set()
+        if best:
+            facts.add(("best", "posterior", best["posterior"]))
+            facts.add(("best", "verified_cues", len(result["supporting_verified_cues"])))
+        if loc.road_id is not None:
+            facts.add((f"road:{loc.road_id}", "stopped_vehicles", self.state.road_load(loc.road_id)["stopped"]))
+        derived, trace = self.rule_engine.run(facts)
+        result["rule_trace"] = trace
+        result["reflex"] = [list(c) for c in derived if c[1] == "suspect_blockage"]
+        if any(c[1] == "request_more_information" for c in derived) and result["decision"] == "confirm":
+            result["decision"] = "request_more_information"
+        self.memory.observe(f"symptoms:{loc.kind}:{loc.id}", {"cues": cues, "decision": result["decision"]}, ttl_s=120)
+        return result
 
     def rules(self) -> dict[str, Any]:
         return {k: self.memory.rule(k, v) for k, v in DEFAULT_RULES.items()}

@@ -3,15 +3,17 @@
 const signalSites=[], approachesByRoad=new Map(), signalHeads=[];
 const darkReservations=new Map();
 let signalRevision=0, signalClock=0;
-function signalPhaseAt(t){
- const f=((t%46)+46)%46;
- return f<18?'NS':f<21?'NS_Y':f<23?'ALL_RED':f<41?'EW':f<44?'EW_Y':'ALL_RED';
+// g = north-south green seconds (default 18). The swarm controllers (backend app/swarm.py) may shift it within
+// 10-26 s; yellow (3 s) and all-red (2 s) clearances and the 46 s cycle never change.
+function signalPhaseAt(t,g){
+ const G=typeof g==='number'&&g>=10&&g<=26?g:18,f=((t%46)+46)%46;
+ return f<G?'NS':f<G+3?'NS_Y':f<G+5?'ALL_RED':f<41?'EW':f<44?'EW_Y':'ALL_RED';
 }
 function stepSignals(dt){
  signalClock+=dt;
  for(const [i,j] of signalSites.entries()){
   if(j.mode!=='auto')continue;
-  j.timer=(signalClock+i*5)%46;j.phase=signalPhaseAt(j.timer);
+  j.timer=(signalClock+i*5)%46;j.phase=signalPhaseAt(j.timer,j.split);
  }
 }
 function buildSignals(){

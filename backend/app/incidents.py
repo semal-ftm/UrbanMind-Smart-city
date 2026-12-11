@@ -10,7 +10,7 @@ from .agents.coordinator import CoordinatorAgent
 from .agents.vision import VisionAgent
 from .bus import EventBus
 from .db import Database
-from .models import Incident, IncidentRequest, Location, Observation
+from .models import Incident, IncidentRequest, Location, Observation, SymptomReport, Target
 from .runtime import AgentRuntime
 from .state import CityState, UnknownTarget
 
@@ -28,6 +28,8 @@ class IncidentService:
         self._tasks: set[asyncio.Task] = set()
         self.executor = None  # set by the app (Phase B): receives proposals, releases actions on close
         self.evaluator = None  # set by the app (Phase C): evaluates the response when the incident closes
+        self.beliefs = None    # set by the app (Phase E): belief bases
+        self.knowledge = None  # set by the app (Phase E): dynamic knowledge graph updates
 
     async def publish(self, incident: Incident) -> None:
         incident.updated_at = time.time()
@@ -93,6 +95,53 @@ class IncidentService:
         task.add_done_callback(self._tasks.discard)
         return {"status": "created", "incident": incident.model_dump(), "detection": detection}
 
+    async def report_symptoms(self, rep: SymptomReport) -> dict[str, Any]:
+        """Abductive detection: explain the symptoms, verify, then confirm an incident or ask for more evidence."""
+        await self.runtime.status("vision", "processing", f"Explaining {len(rep.cues)} symptom(s) by abduction")
+        try:
+            loc = await self.runtime.tool("vision", "resolve_target", rep.target.model_dump(), lambda: self.state.resolve(rep.target), None)
+        except UnknownTarget as exc:
+            await self.runtime.status("vision", "failed", "Symptoms rejected", summary=str(exc))
+            raise
+        result = await self.runtime.tool("vision", "abduce.symptoms", {"cues": rep.cues, "place": loc.name},
+                                         lambda: self.vision.abduce(list(rep.cues), loc), None)
+        best = result["best"]
+        steps = ([{"step": "rank before verification", "ranked": result["ranked_before_verification"]},
+                  {"step": "verify cues against the simulator", "checks": result["checks"]},
+                  {"step": "rank after verification", "ranked": result["ranked"]}] + result["rule_trace"])
+        await self.runtime.trace("vision", "abductive", f"What explains {', '.join(rep.cues)} at {loc.name}?", steps, None,
+                                 {"best": best, "decision": result["decision"], "ask_for": result["ask_for"]})
+        bb = self.beliefs.of("vision") if self.beliefs else None
+        subject = f"{loc.kind}:{loc.id}"
+        if bb and best:
+            await bb.revise(subject, "hypothesis", best["hypothesis"], source="abduction", confidence=best["posterior"],
+                            status="hypothesis", reasoning="abductive",
+                            reason=f"best explanation of {', '.join(rep.cues)} (posterior {best['posterior']})")
+        if result["decision"] != "confirm" or not best:
+            ask = ", ".join(c.replace("_", " ") for c in result["ask_for"]) or "a camera check of the place"
+            msg = await self.runtime.send("vision", "operator", "REQUEST",
+                                          f"Not enough evidence at {loc.name}: best explanation "
+                                          f"{best['hypothesis'].replace('_', ' ') if best else 'none'} ({best['posterior'] if best else 0:.0%}). "
+                                          f"Please check: {ask}. Nothing was dispatched (rule V1).", None,
+                                          {"result": {k: result[k] for k in ("ranked", "checks", "ask_for")}}, priority=3,
+                                          evidence=[f"cue:{c}" for c in rep.cues])
+            await self.runtime.status("vision", "completed", "More information requested", summary=msg.content)
+            return {"status": "need_more_information", "abduction": result, "location": loc.model_dump()}
+        if bb:
+            await bb.revise(subject, "hypothesis", best["hypothesis"], source="abduction + simulator", confidence=best["posterior"],
+                            status="verified", reasoning="abductive",
+                            reason=f"confirmed: verified cue(s) {', '.join(result['supporting_verified_cues'])} support it")
+        kind = best["hypothesis"]
+        if kind == "power_outage":
+            target = Target(kind="power_zone", id=str(loc.zone))
+        elif kind in ("road_accident", "traffic_congestion") and loc.kind == "building":
+            target = Target(kind="road", id=str(loc.road_id))
+        else:
+            target = rep.target
+        note = f"abduction: {', '.join(rep.cues)} -> {kind} ({best['posterior']:.0%}); verified {', '.join(result['supporting_verified_cues'])}"
+        out = await self.report(IncidentRequest(type=kind, target=target, severity=rep.severity, note=note[:280]))
+        return {**out, "status": "confirmed", "incident_status": out["status"], "abduction": result}
+
     async def _coordinate(self, incident: Incident, detection: dict[str, Any]) -> None:
         incident.status = "coordinating"
         await self.bus.publish("incident.updated", {"incident": incident.model_dump()}, incident.id)
@@ -137,6 +186,8 @@ class IncidentService:
             except Exception:  # an evaluation problem must never block closing the incident
                 log.exception("evaluation of %s failed", incident_id)
         self.db.save_incident(incident.id, incident.model_dump(), incident.status)
+        if self.knowledge:
+            self.knowledge.note_closed(incident.id)
         await self.bus.publish("incident.updated", {"incident": incident.model_dump()}, incident.id)
         # Agents requested for this incident go back to their resting state.
         for name, info in self.runtime.agents.items():

@@ -1,4 +1,4 @@
-"""FastAPI application: REST API + WebSocket for the UrbanMind-X agent backend (Phase D).
+"""FastAPI application: REST API + WebSocket + MCP server for the UrbanMind-X agent backend (Phase E).
 
 Run from the backend folder:  python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 """
@@ -7,7 +7,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from contextlib import asynccontextmanager
+import time
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any, Optional
 
 from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
@@ -22,7 +23,15 @@ from .agents.emergency import EmergencyAgent
 from .agents.energy import EnergyAgent
 from .agents.evaluator import EvaluatorAgent
 from .agents.knowledge import KnowledgeAgent, QueryError
-from .agents.registry import SPECS
+from .agents.registry import SPECS, SYSTEM_TYPE
+from .beliefs import BeliefHub
+from .kea import KEA
+from .mcp_client import AgentMcpClient, McpCallError
+from .mcp_server import McpHub
+from .online import OnlineRepository
+from .rag import RagStore, incident_chunk
+from .situation import SituationMonitor
+from .swarm import SwarmHost
 from .agents.routing import RoutingAgent
 from .agents.traffic import TrafficAgent
 from .agents.vision import VisionAgent
@@ -33,7 +42,7 @@ from .executor import Executor
 from .incidents import IncidentService
 from .llm import LLMProvider
 from .memory import KINDS, MemoryHub
-from .models import CityStatic, IncidentRequest, Telemetry
+from .models import CityStatic, IncidentRequest, SymptomReport, Telemetry
 from .policy import RULES as POLICY_RULES
 from .rcca import RCCA, RccaPlanner
 from .shadow import MODEL as SHADOW_MODEL
@@ -43,17 +52,19 @@ from .state import CityState, UnknownTarget
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("urbanmind")
-PROTOCOL_VERSION = 4
+PROTOCOL_VERSION = 5
 
 
 class Services:
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, mcp_hub: Optional[McpHub] = None):
         self.settings = settings
         self.db = Database(settings.database_path)
         self.bus = EventBus(self.db)
         self.memory = MemoryHub(self.db)
         self.runtime = AgentRuntime(self.bus, self.memory)
         self.state = CityState()
+        self.runtime.version = lambda: self.state.version
+        self.beliefs = BeliefHub(self.bus, lambda: self.state.version)
         self.adapter = ThreeJsAdapter()
         self.llm = LLMProvider(settings)
         self.vision = VisionAgent(self.state, self.memory.for_agent("vision"))
@@ -84,6 +95,85 @@ class Services:
         self.incidents.executor = self.executor
         self.incidents.evaluator = self.evaluator
         self.tasks: set[asyncio.Task] = set()
+        # ---------- Phase E ----------
+        self.vision.power_state = lambda zone: self.energy.zone_state(zone) if self.state.loaded else None
+        self.incidents.beliefs = self.beliefs
+        self.incidents.knowledge = self.knowledge
+        self.rag = RagStore(settings.rag_embedder)
+        self.online = OnlineRepository(settings.knowledge_repo_url, settings.online_sources)
+        self.mcp = mcp_hub or McpHub(lambda: self)
+        self.kea = KEA(self.mcp, self.llm, self.bus)
+        self.knowledge.kea = self.kea
+        self.swarm = SwarmHost(self.state, self.adapter, self.bus, self.executor, self.energy)
+        self.swarm.enabled = settings.swarm_mode != "off"
+        self.situation = SituationMonitor(self.state, self.runtime, self.beliefs, self.knowledge, self.energy, self.emergency)
+        self.evaluator.route_of = self._route_of
+        self.evaluator.sim_clock = self._sim_clock
+        self.evaluator.on_verified = lambda ev: self.rag.add([incident_chunk(ev)]) if self.rag.ready else None
+        self.bus.listeners.append(self._kg_listener)
+        self.runtime.subscribe("road.blocked", "routing", self._routing_on_blocked)
+        self.runtime.subscribe("road.blocked", "traffic", self._told("traffic", "blocked", True))
+        self.runtime.subscribe("road.opened", "traffic", self._told("traffic", "blocked", False))
+        self.runtime.subscribe("road.blocked", "knowledge", lambda m: self.knowledge.note_closure(None, int(m.data["road"])))
+        self.runtime.subscribe("zone.power", "traffic", self._told("traffic", "powered", None))
+        self.runtime.subscribe("zone.power", "coordinator", self._told("coordinator", "powered", None))
+        for spec in SPECS.values():
+            rules = self.memory.for_agent(spec.name).rule("deductive_rules") or [{"id": r.split(" ")[0], "text": r} for r in spec.rules]
+            self.beliefs.of(spec.name).rules = rules
+
+    # ---------- Phase E wiring ----------
+    def _sim_clock(self) -> Optional[float]:
+        """Simulation seconds from the latest telemetry, or None while it is stale (no simulation tab sending)."""
+        at = self.state.telemetry_at
+        if at is None or time.time() - at > 15:
+            return None
+        return float(self.state.telemetry.sim_time)
+
+    def _route_of(self, incident_id: str, unit: str) -> Optional[dict[str, Any]]:
+        r = next((a for a in self.executor.for_incident(incident_id) if a.type == "set_route" and a.params.get("unit") == unit), None)
+        return r.params if r else None
+
+    def _kg_listener(self, ev: dict[str, Any]) -> None:
+        t, d = ev["type"], ev.get("data") or {}
+        if t == "incident.created":
+            self.knowledge.add_incident(d["incident"])
+        elif t == "action.executed":
+            a = d["action"]
+            if a["type"] == "dispatch_unit":
+                self.knowledge.note_dispatch(a["incident_id"], a["params"]["unit"], a["params"].get("service", ""))
+            elif a["type"] == "close_road":
+                self.knowledge.note_closure(a["incident_id"], int(a["params"]["road"]))
+
+    def _told(self, agent: str, predicate: str, value: Any):
+        async def handler(msg) -> None:
+            data = msg.data
+            subject = f"road:{data['road']}" if "road" in data else f"zone:{data.get('zone')}"
+            val = data.get("powered") if value is None else value
+            await self.beliefs.of(agent).revise(subject, predicate, val, source=f"{msg.sender} ({msg.id}, topic {msg.topic})",
+                                                confidence=0.9, status="unverified", reasoning="told",
+                                                reason=f"told by the {msg.sender} agent on topic {msg.topic}")
+        return handler
+
+    async def _routing_on_blocked(self, msg) -> None:
+        road = int(msg.data["road"])
+        bb = self.beliefs.of("routing")
+        await bb.revise(f"road:{road}", "blocked", True, source=f"vision ({msg.id})", confidence=0.9, status="unverified",
+                        reasoning="told", reason="told by the Vision Agent on topic road.blocked")
+        confirmed = await bb.verify(f"road:{road}", "blocked")      # safety-critical: check the simulator first
+        if confirmed is False:
+            return
+        routes = {}
+        for d in self.executor.actions.values():
+            if d.type == "dispatch_unit" and d.status == "executed":
+                r = self._route_of(d.incident_id, d.params["unit"])
+                if r:
+                    routes[d.params["unit"]] = [int(s["road"]) for s in r.get("steps") or []]
+        derived, trace = self.routing.deduce([road], routes)
+        need = sorted(c[0] for c in derived if c[1] == "needs_alternative")
+        await self.runtime.trace("routing", "deductive", f"Road {road} is blocked: which routes must change?", trace, None,
+                                 {"excluded_roads": [road], "routes_needing_alternative": need, "active_routes": len(routes)})
+        if need:
+            await self.executor.reroute_for_closure(road)
 
     @staticmethod
     def adapter_sumo_status() -> dict[str, Any]:
@@ -104,23 +194,52 @@ class Services:
                 "knowledge": self.knowledge.stats(), "eta_calibration": self.routing.calibration,
                 "planner_mode": self.planner.mode, "plans": list(self.planner.records.values())[-20:],
                 "benchmark": self.bench.status(),
+                "system": {"type": SYSTEM_TYPE, "agent_types": {s.name: s.agent_type for s in SPECS.values()}},
+                "swarm": self.swarm.last_round or {"enabled": self.swarm.enabled},
+                "rag": self.rag.describe(), "mcp_tools": sorted(self.mcp.list_acl()), "online": self.online.describe(),
+                "kea_history": self.kea.history[-3:],
                 "recent": list(self.bus.recent)[-120:]}
+
+    async def startup(self) -> None:
+        """Background start-up work: embed the knowledge repository, load verified incidents, fetch online sources."""
+        await asyncio.to_thread(self.rag.build)
+        olds = [r["value"] for r in self.memory.for_agent("evaluator").episodes(200, prefix="verified:")]
+        if olds:
+            self.rag.add([incident_chunk(ev) for ev in olds if isinstance(ev, dict) and ev.get("id")])
+        if self.online.repo_url:
+            chunks = await self.online.fetch_repository()
+            if chunks:
+                await asyncio.to_thread(self.rag.add, chunks)
 
 
 def create_app(settings: Optional[Settings] = None) -> FastAPI:
     settings = settings or load_settings()
 
+    mcp_hub = McpHub(lambda: app.state.svc)
+    mcp_http = mcp_hub.server.streamable_http_app(streamable_http_path="/") if settings.mcp_http else None
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        app.state.svc = Services(settings)
+        svc_ = Services(settings, mcp_hub)
+        app.state.svc = svc_
         summary = asyncio.create_task(_summary_loop(app))
-        log.info("UrbanMind-X backend ready; LLM: %s", app.state.svc.llm.describe())
-        yield
-        summary.cancel()
-        await app.state.svc.incidents.drain()
-        app.state.svc.db.close()
+        swarm = asyncio.create_task(svc_.swarm.run())
+        svc_.spawn(svc_.startup())
+        log.info("UrbanMind-X backend ready; LLM: %s", svc_.llm.describe())
+        async with AsyncExitStack() as stack:
+            if mcp_http is not None:
+                await stack.enter_async_context(mcp_hub.server.session_manager.run())
+            yield
+            summary.cancel()
+            swarm.cancel()
+            await svc_.incidents.drain()
+            for t in list(svc_.tasks):
+                t.cancel()
+        svc_.db.close()
 
-    app = FastAPI(title="UrbanMind-X agent backend", version="0.4.0-phaseD", lifespan=lifespan)
+    app = FastAPI(title="UrbanMind-X agent backend", version="0.5.0-phaseE", lifespan=lifespan)
+    if mcp_http is not None:
+        app.mount("/mcp", mcp_http)
     app.add_middleware(CORSMiddleware, allow_origins=list(settings.allowed_origins), allow_methods=["GET", "POST"],
                        allow_headers=["Content-Type"])
 
@@ -131,14 +250,13 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     @app.get("/api/health")
     async def health():
         s = svc()
-        return {"status": "ok", "phase": "D", "approval_mode": s.executor.approval_mode, "planner_mode": s.planner.mode, "llm": s.llm.describe(), "city_loaded": s.state.loaded,
+        return {"status": "ok", "phase": "E", "system": SYSTEM_TYPE, "rag": s.rag.describe()["embedder"], "swarm": s.swarm.enabled, "approval_mode": s.executor.approval_mode, "planner_mode": s.planner.mode, "llm": s.llm.describe(), "city_loaded": s.state.loaded,
                 "state_version": s.state.version, "clients": len(s.bus.clients)}
 
     @app.get("/api/agents")
     async def agents():
         s = svc()
-        return [{**a.model_dump(), "contract": {"inputs": SPECS[a.name].inputs, "outputs": SPECS[a.name].outputs,
-                                                 "activation": SPECS[a.name].activation, "tools": SPECS[a.name].tools}}
+        return [{**a.model_dump(), "contract": SPECS[a.name].contract(), "activations": s.runtime.activations.get(a.name, 0)}
                 for a in s.runtime.agents.values()]
 
     @app.get("/api/state")
@@ -263,6 +381,97 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             raise HTTPException(409, "A benchmark is already running")
         return s.bench.status()
 
+    # ---------- Phase E: beliefs, reasoning, KG, ontology, RAG, MCP, KEA, swarm ----------
+    @app.get("/api/system")
+    async def system():
+        s = svc()
+        return {"type": SYSTEM_TYPE, "agents": {n: {"type": sp.agent_type, "title": sp.title} for n, sp in SPECS.items()},
+                "activations": s.runtime.activations, "subscriptions": {t: [a for a, _ in v] for t, v in s.runtime.subscriptions.items()},
+                "mcp": {"tools": s.mcp.list_acl(), "http": settings.mcp_http}, "rag": s.rag.describe(), "online": s.online.describe(),
+                "swarm": {"enabled": s.swarm.enabled, "controllers": len(s.swarm.controllers)}, "llm": s.llm.describe()}
+
+    @app.get("/api/beliefs")
+    async def beliefs_all():
+        s = svc()
+        return {name: s.beliefs.of(name).snapshot() for name in SPECS}
+
+    @app.get("/api/beliefs/{agent}")
+    async def beliefs(agent: str):
+        if agent not in SPECS:
+            raise HTTPException(404, "Unknown agent")
+        return svc().beliefs.of(agent).snapshot()
+
+    @app.post("/api/beliefs/{agent}/verify")
+    async def verify_belief(agent: str, subject: str = Body(...), predicate: str = Body(...)):
+        if agent not in SPECS:
+            raise HTTPException(404, "Unknown agent")
+        return {"result": await svc().beliefs.of(agent).verify(subject, predicate)}
+
+    @app.get("/api/kg/view")
+    async def kg_view():
+        return await asyncio.to_thread(svc().knowledge.graph_view)
+
+    @app.get("/api/ontology/inferences")
+    async def ontology_inferences():
+        return await asyncio.to_thread(svc().knowledge.infer)
+
+    @app.get("/api/rag/search")
+    async def rag_search(q: str, k: int = 4):
+        if not 3 <= len(q) <= 400 or not 1 <= k <= 10:
+            raise HTTPException(400, "q must be 3-400 characters and k 1-10")
+        s = svc()
+        return {"hits": await asyncio.to_thread(s.rag.search, q, k), "store": s.rag.describe()}
+
+    @app.get("/api/mcp/tools")
+    async def mcp_tools():
+        s = svc()
+        return {"tools": await AgentMcpClient(s.mcp, "operator").list_tools(), "acl": s.mcp.list_acl(),
+                "http_endpoint": "/mcp/" if settings.mcp_http else None}
+
+    @app.get("/api/mcp/calls")
+    async def mcp_calls():
+        return list(svc().mcp.calls)[-100:]
+
+    @app.post("/api/mcp/call")
+    async def mcp_call(tool: str = Body(...), args: dict = Body(default={}), as_agent: str = Body("operator")):
+        if as_agent not in tuple(SPECS) + ("operator", "external"):
+            raise HTTPException(400, "unknown caller")
+        try:
+            return {"ok": True, "result": await AgentMcpClient(svc().mcp, as_agent).call(tool, args)}
+        except McpCallError as exc:
+            return {"ok": False, "error": str(exc)}
+
+    @app.post("/api/kea/ask")
+    async def kea_ask(question: str = Body(..., embed=True), include_online: bool = Body(False, embed=True)):
+        if not 3 <= len(question) <= 400:
+            raise HTTPException(400, "question must be 3-400 characters")
+        return await svc().kea.answer(question, include_online)
+
+    @app.get("/api/swarm")
+    async def swarm_state():
+        s = svc()
+        return s.swarm.last_round or {"enabled": s.swarm.enabled, "round": 0}
+
+    @app.post("/api/swarm")
+    async def swarm_set(mode: str = Body(..., embed=True)):
+        if mode not in ("on", "off"):
+            raise HTTPException(400, "mode must be on or off")
+        s = svc()
+        s.swarm.enabled = mode == "on"
+        await s.bus.publish("swarm.mode", {"enabled": s.swarm.enabled})
+        return {"enabled": s.swarm.enabled}
+
+    @app.post("/api/swarm/tick")
+    async def swarm_tick(apply: bool = Body(True, embed=True)):
+        return await svc().swarm.tick(apply=apply)
+
+    @app.post("/api/symptoms", status_code=201)
+    async def symptoms(rep: SymptomReport):
+        try:
+            return await svc().incidents.report_symptoms(rep)
+        except UnknownTarget as exc:
+            raise HTTPException(422, str(exc))
+
     @app.get("/api/memory/{agent}")
     async def memory(agent: str, incident_id: Optional[str] = None):
         if agent not in SPECS:
@@ -321,6 +530,10 @@ async def _handle(s: Services, ws: WebSocket, raw: str) -> None:
             version = s.state.ingest(Telemetry.model_validate(data))
             s.vision.learn()
             await _reply(ws, "telemetry.ack", {"version": version}, ref)
+            try:
+                await s.situation.on_telemetry()
+            except Exception:  # perception problems must never stop telemetry
+                log.exception("situation monitor failed")
         elif kind == "incident.create":
             result = await s.incidents.report(IncidentRequest.model_validate(data))
             await _reply(ws, "incident.result", result, ref)
@@ -357,6 +570,27 @@ async def _handle(s: Services, ws: WebSocket, raw: str) -> None:
                 return
             s.planner.mode = mode
             await s.bus.publish("planner.mode", {"mode": mode})
+        elif kind == "symptoms.report":
+            result = await s.incidents.report_symptoms(SymptomReport.model_validate(data))
+            await _reply(ws, "symptoms.result", result, ref)
+        elif kind == "kea.ask":
+            q = str(data.get("question") or "")[:400]
+            if len(q) < 3:
+                await _reply(ws, "error", {"message": "Ask a longer question", "for": kind}, ref)
+                return
+
+            async def ask(q=q, online=bool(data.get("include_online"))):
+                try:
+                    await _reply(ws, "kea.result", await s.kea.answer(q, online), ref)
+                except Exception as exc:
+                    await _reply(ws, "error", {"message": f"KEA failed: {exc}", "for": kind}, ref)
+            s.spawn(ask())
+        elif kind == "swarm.mode":
+            if data.get("mode") not in ("on", "off"):
+                await _reply(ws, "error", {"message": "Invalid swarm mode", "for": kind}, ref)
+                return
+            s.swarm.enabled = data["mode"] == "on"
+            await s.bus.publish("swarm.mode", {"enabled": s.swarm.enabled})
         elif kind == "ping":
             await _reply(ws, "pong", {"version": s.state.version}, ref)
         else:

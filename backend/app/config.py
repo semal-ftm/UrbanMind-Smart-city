@@ -21,6 +21,12 @@ class Settings:
     allowed_origins: tuple[str, ...] = field(default=("http://127.0.0.1:8080", "http://localhost:8080"))
     database_path: Path = BACKEND_DIR / "data" / "urbanmind.db"
     planner_mode: str = "rcca"   # Phase D: "rcca" tests plans in the shadow simulator first; "off" = adaptive plan untested
+    # Phase E
+    rag_embedder: str = "auto"          # auto | fastembed | hashing
+    knowledge_repo_url: str = ""        # optional online markdown repository (see app/online.py)
+    online_sources: tuple[str, ...] = ()  # e.g. ("wikipedia",); empty = no online lookups
+    swarm_mode: str = "on"              # on | off: decentralised signal controllers
+    mcp_http: bool = True               # mount the MCP server at /mcp for external MCP clients (localhost)
 
     @property
     def llm_configured(self) -> bool:
@@ -43,4 +49,9 @@ def load_settings() -> Settings:
         allowed_origins=origins,
         database_path=db,
         planner_mode=os.getenv("PLANNER_MODE", "rcca").strip().lower(),
+        rag_embedder=os.getenv("RAG_EMBEDDER", "auto").strip().lower(),
+        knowledge_repo_url=os.getenv("KNOWLEDGE_REPO_URL", "").strip(),
+        online_sources=tuple(x.strip().lower() for x in os.getenv("ONLINE_SOURCES", "").split(",") if x.strip()),
+        swarm_mode=os.getenv("SWARM_MODE", "on").strip().lower(),
+        mcp_http=os.getenv("MCP_HTTP", "on").strip().lower() in ("on", "1", "true", "yes"),
     )

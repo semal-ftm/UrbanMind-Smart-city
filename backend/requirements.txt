@@ -9,3 +9,9 @@ groq>=0.11
 httpx>=0.27
 pytest>=8.0
 rdflib>=7.0
+# Phase E
+mcp>=2.3
+owlrl>=7.0
+numpy>=1.26
+faiss-cpu>=1.8
+fastembed>=0.4

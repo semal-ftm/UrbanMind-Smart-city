@@ -4,6 +4,44 @@
 
 Extract the whole ZIP. With Node.js installed, double-click **START-WINDOWS.bat** on Windows. On macOS or Linux run `node server.mjs` and open http://127.0.0.1:8080. The renderer and its MIT license are included. The authored city works offline. Optional live map import needs internet. For the offline compatibility view, open **index.html**.
 
+## V44 agent types, reasoning, knowledge and swarm (Phase E)
+
+Each of the eight agents now has a course type:
+
+- Vision and Energy: model-based reflex
+- Traffic: utility-based
+- Emergency and Routing: goal-based
+- Knowledge: KEA
+- Coordinator: hierarchical
+- Evaluator: learning
+
+Only the agents an incident needs are activated.
+
+The **AI Agents** monitor has four new tabs:
+
+- **Reasoning:** deductive rule traces, plus **Explain symptoms** for abduction.
+- **Beliefs:** per-agent facts, beliefs, rules and revision history.
+- **Knowledge:** ask the KEA, see the live knowledge graph, the OWL-RL inferences and the MCP call log.
+- **Swarm:** local signal controllers and the queue line.
+
+The backend now has:
+
+- an OWL ontology with OWL-RL inference
+- RAG with FAISS and provenance labels
+- a real MCP server with 10 tools at `/mcp/`
+
+See [docs/](docs/) for the proposal, agent contracts, ontology, requirements and use cases, and a viva guide.
+
+**Simulation speed.** The **⏩ 1×** button in the bottom bar runs the simulation at 1×, 2×, 4× or 0.5×. The **Simulation speed** slider in the left panel is the same setting, and goes from 0 to 4×. Traffic, signals, people and emergency units all speed up together, so an ambulance reaches the scene sooner in real time.
+
+Travel times and timeouts are still measured in simulation seconds, so a sped-up run does not disturb the ETA learning.
+
+**Traffic jams and emergency units.**
+- A **Traffic jam** now adds a queue of real vehicles on every road leading into it, and traffic near it moves stop-and-go. The Traffic Agent sees these vehicles in telemetry. When the jam is closed, the queue drives away and the extra vehicles leave the simulation.
+- A crash also has a short queue waiting behind it.
+- Emergency units with siren pass stopped queues on the last roads before the scene.
+- A unit that moves while its plan waits for approval is re-planned from where it is, up to three times, instead of failing the `route_start` safety check.
+
 ## V39 smooth start and camera controls
 
 **Start screen.** While the 3D view loads, a **Preparing the city…** screen builds the parts of the city the opening flight will show. It also compiles their shaders in the background, so the descent to the LED billboard no longer stutters. When it reads **City ready**, press **Enter city** to start the intro, or **Skip intro** to go straight to the usual view.

@@ -1,4 +1,4 @@
-# UrbanMind-X agent backend (Phase D)
+# UrbanMind-X agent backend (Phase E)
 
 A Python service that the existing Three.js city connects to. It receives the city's state and runs eight agents on operator-triggered (simulated) incidents: Vision, Coordinator, Emergency, Routing, Traffic, Knowledge, Energy and Evaluator. It streams every agent status, message, tool call and action to the AI Agent Monitor in the browser.
 
@@ -246,6 +246,67 @@ The Coordinator's `respond` node runs these three in dependency order.
   - Without the cascade term: more risk (cascade 0.92, trips 5 %).
   - With one run per plan: more hospital downtime (11.8 s against 9.0 s), and more risk (cascade 0.96).
 
+## Phase E: agent types, reasoning, beliefs, KEA, MCP, RAG, swarm
+
+Full notes are in [`../docs/`](../docs/): PROPOSAL, AGENTS_AND_REASONING, ONTOLOGY, REQUIREMENTS_AND_USE_CASES, IMPLEMENTATION_GUIDE and CHECKLIST.
+
+**New modules in `app/`:**
+
+| Module | Purpose |
+|---|---|
+| `reasoning.py` | Deductive RuleEngine (forward chaining with traces), inductive JunctionDelayLearner and PatternCounter, abductive naive-Bayes Abducer |
+| `beliefs.py` | Per-agent facts, beliefs, revision history, verification against the simulator, and staleness |
+| `situation.py` | Turns telemetry changes into facts and the topics `road.blocked`, `road.opened` and `zone.power` |
+| `rag.py` | RAG with fastembed and FAISS; every passage carries its provenance |
+| `online.py` | Optional online repository and Wikipedia lookup. Off by default. |
+| `mcp_server.py` | Real MCP server with 10 tools, validation, per-agent ACL and a call log. Served in memory and at `/mcp/` (Streamable HTTP). |
+| `mcp_client.py` | MCP client used by the agents |
+| `kea.py` | Knowledge Enhanced Agent: source selection → MCP → provenance check → grounded answer |
+| `swarm.py` | Local junction controllers with neighbour exchange and safety skips |
+
+**Settings** (environment variables, see `.env.example`):
+
+- `RAG_EMBEDDER=fastembed|hashing`
+- `KNOWLEDGE_REPO_URL`
+- `ONLINE_SOURCES`
+- `SWARM_MODE=apply|advise|off`
+- `MCP_HTTP=1`
+
+**MCP demo** (with the backend running on port 8000):
+
+```
+.venv\Scripts\python scripts\mcp_demo.py
+.venv\Scripts\python scripts\mcp_demo.py --as vision     # shows a permission denial
+```
+
+**New REST endpoints:**
+
+- `GET /api/system`
+- `GET /api/beliefs`, `GET /api/beliefs/{agent}`, `POST /api/beliefs/{agent}/verify`
+- `GET /api/kg/view`
+- `GET /api/ontology/inferences`
+- `GET /api/rag/search?q=`
+- `GET /api/mcp/tools`, `GET /api/mcp/calls`, `POST /api/mcp/call {tool, args, as_agent}`
+- `POST /api/kea/ask {question}`
+- `GET /api/swarm`, `POST /api/swarm {mode}`, `POST /api/swarm/tick`
+- `POST /api/symptoms`
+
+**New WebSocket message types:**
+
+- `symptoms.report` → `symptoms.result`
+- `kea.ask` → `kea.result`
+- `swarm.mode`
+- events: `reasoning.trace`, `belief.updated`, `mcp.call`, `kea.answer`, `swarm.tick`
+
+**Phase E limitations:**
+
+- The LLM explanation path was not run (no key configured).
+- Online sources are off by default and untested against a real remote.
+- MCP caller names are self-declared, with no authentication.
+- OWL-RL inference takes 1.5–2.4 s on the full city; it is cached per graph revision.
+- The swarm runs only while a simulation tab is connected.
+
+
 ## WebSocket protocol (`/ws`)
 
 **Browser → backend:**
@@ -316,7 +377,7 @@ The Coordinator's `respond` node runs these three in dependency order.
 - **The benchmark grades with the same model family:** its truth runs use unseen seeds and shifted parameters, but they are still this simple model. The results are evidence about the model only, not about real traffic or real grids.
 - **Weights were tuned once:** the cost reference was raised from 8 to 40 after the first development runs. That included one run on the benchmark city, so the benchmark city isn't a strictly untouched test set.
 - **Simple power model:** each zone is one circle around its substation. Its load is its building count, and its capacity is that load × 1.1. There are no load flows and no line limits.
-- **No document retrieval yet:** the Knowledge Agent answers only from the graph, not from local documents.
+- **Document retrieval (Phase E):** the RAG corpus in `app/knowledge/docs` is synthetic project guidance, labelled `curated-synthetic`. It is not official procedures.
 - **One simulation tab:** actions go to the browser tab that last sent the city. Other tabs only watch.
 - **Arrival times use wall-clock time:** they become inaccurate if the browser tab is paused or throttled.
 - **Simulated incidents only:** they come from the scenario controls. No video or CCTV processing.

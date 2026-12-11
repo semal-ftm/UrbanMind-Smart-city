@@ -97,8 +97,11 @@ class PolicyGate:
             rule("route_length", 0 < length <= LIMITS["max_route_length_m"], f"{length:.0f} m")
             if execution:
                 unit = self.emergency.unit(str(p.get("unit")))
-                ok = bool(unit and steps and unit["road"] == steps[0]["road"] and unit["sign"] == steps[0]["sign"])
-                rule("route_start", ok, "starts on the unit's current road" if ok else "unit is no longer on the first road")
+                # A moving unit may already be a few roads along its route; the simulation follows the route from there.
+                at = next((i for i, s in enumerate(steps[:4]) if unit and unit["road"] == s["road"] and unit["sign"] == s["sign"]), None)
+                ok = at is not None
+                rule("route_start", ok, ("starts on the unit's current road" if at == 0 else f"unit is already on step {at + 1} of the route")
+                     if ok else "unit is no longer on the route")
         elif a.type == "signal_priority":
             j = self.city.junctions.get(str(p.get("junction")))
             rule("junction_exists", j is not None, str(p.get("junction")))

@@ -1,4 +1,4 @@
-"""Routing Agent (search-based).
+"""Routing Agent (goal-based: search toward the goal, the incident).
 
 Builds a directed road graph from the city the browser sent (one-way rules, drivable roads only) and finds
 routes with Dijkstra on travel-time costs:
@@ -9,6 +9,13 @@ routes with Dijkstra on travel-time costs:
 Closed roads are left out of the search. Routes are expressed exactly as the browser drives them: a list of
 (road, direction) steps from the unit's current road to the incident road. Alternatives come from Yen's
 k-shortest simple paths on the same costs.
+
+Phase E reasoning
+- deductive (RT1/RT2): a blocked road is excluded from every route; a route that uses an excluded road needs an
+  alternative. When the perception layer publishes `road.blocked`, the Routing Agent (a subscriber) runs these rules
+  and asks for the affected active dispatches to be re-routed.
+- inductive: junctions that repeatedly delay units get a learned penalty (seconds, bounded 0-30 s, needs 2+ samples),
+  added to the cost of every road ending at that junction. The Evaluator Agent supplies the observations.
 """
 from __future__ import annotations
 
@@ -19,6 +26,7 @@ from typing import Any, Iterable, Optional
 import networkx as nx
 
 from ..memory import AgentMemory
+from ..reasoning import JunctionDelayLearner, RuleEngine, routing_rules
 from ..state import CityState
 
 RULES = {
@@ -47,6 +55,11 @@ class RoutingAgent:
         self._xy: dict[str, tuple[float, float]] = {}
         # Phase C: set by the Evaluator Agent from observed arrivals (observed / predicted travel time).
         self.calibration = 1.0
+        # Phase E: inductive junction delay penalties, persisted in procedural memory.
+        self.learner = JunctionDelayLearner(memory.rule("junction_delay_stats", {}) or {})
+        self._node_junction: dict[str, str] = {}
+        self.rules = RuleEngine(routing_rules())
+        memory.set_rule("deductive_rules", [r.describe() for r in self.rules.rules])
 
     # ---------- graph ----------
     def drivable(self, road_id: int) -> bool:
@@ -67,6 +80,38 @@ class RoutingAgent:
             if r.one_way in (0, -1):
                 edges.append((r.b, r.a, r.id, -1))
         self._edges, self._xy, self._serial = edges, xy, self.city.static_serial
+        self._node_junction = {}
+        for node, (x, z) in xy.items():
+            for j in self.city.junctions.values():
+                if math.hypot(j.x - x, j.z - z) <= 30.0:
+                    self._node_junction[node] = j.id
+                    break
+
+    def junction_of(self, node: str) -> Optional[str]:
+        self._rebuild()
+        return self._node_junction.get(node)
+
+    def junctions_on_nodes(self, nodes: list[str]) -> list[str]:
+        out: list[str] = []
+        for n in nodes:
+            j = self.junction_of(n)
+            if j and j not in out:
+                out.append(j)
+        return out
+
+    def learn_junction_delay(self, nodes: list[str], predicted_s: float, actual_s: float) -> list[dict[str, Any]]:
+        """Inductive step (called by the Evaluator): share a late arrival's extra time among the route's junctions."""
+        out = self.learner.observe(self.junctions_on_nodes(nodes), predicted_s, actual_s)
+        self.memory.set_rule("junction_delay_stats", self.learner.stats)
+        return out
+
+    def deduce(self, blocked: Iterable[int], routes: dict[str, list[int]]) -> tuple[set, list[dict[str, Any]]]:
+        """Deductive rules RT1/RT2: which roads are excluded and which routes need an alternative."""
+        facts = {(f"road:{r}", "blocked", True) for r in blocked}
+        for unit, roads in routes.items():
+            for r in roads:
+                facts.add((f"road:{r}", "used_by_route", unit))
+        return self.rules.run(facts)
 
     def road_cost(self, road_id: int) -> float:
         r = self.city.roads[road_id]
@@ -82,7 +127,7 @@ class RoutingAgent:
         for u, v, rid, sign in self._edges:
             if rid in avoid:
                 continue
-            c = self.road_cost(rid)
+            c = self.road_cost(rid) + self.learner.penalty(self._node_junction.get(v, ""))
             if not g.has_edge(u, v) or g[u][v]["cost"] > c:
                 g.add_edge(u, v, cost=c, road=rid, sign=sign)
         return g

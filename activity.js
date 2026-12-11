@@ -343,7 +343,7 @@ function buildPanel(){
  $('apMode').onclick=e=>{const m=e.target.closest('button')?.dataset.mode;if(m)setTrafficMode(m);};
  $('apTraffic').oninput=e=>{activity.trafficTarget=+e.target.value;activity.mode=Object.entries(trafficModes).find(([,n])=>n===activity.trafficTarget)?.[0]||'custom';syncPanel();};
  $('apPed').oninput=e=>{activity.pedTarget=+e.target.value;syncPanel();};
- $('apSpeed').oninput=e=>{$('speed').value=e.target.value;syncPanel();};
+ $('apSpeed').oninput=e=>{$('speed').value=e.target.value;syncPanel();if(typeof syncSimSpeed==='function')syncSimSpeed();};
  $('apPause').onclick=()=>{$('pause').click();syncPanel();};
  $('apShowTraffic').onchange=e=>{activity.traffic=e.target.checked;if(!activity.traffic)removeAmbient(activity.list.length);else adjustTraffic();updateCars(0,0);renderer?.dynamic?.();syncCounters();};
  $('apShowPeople').onchange=e=>{activity.pedestrians=e.target.checked;updateCars(0,0);renderer?.dynamic?.();syncCounters();};

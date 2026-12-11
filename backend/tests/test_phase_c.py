@@ -182,6 +182,29 @@ def test_evaluator_arrivals_calibrate_routing(world, monkeypatch):
     assert len(late) == 1 and late[0].verdict == "poor" and late[0].subject == "ambulance AMB-9"
 
 
+def test_evaluator_timeout_counts_simulation_time(world, monkeypatch):
+    """A faster simulation reaches the timeout sooner; a paused one never times out while it is paused."""
+    ev = EvaluatorAgent(world["bus"], world["runtime"], world["hub"].for_agent("evaluator"), world["routing"])
+    monkeypatch.setitem(EVAL_RULES, "timeout_min_s", 1.0)
+    monkeypatch.setitem(EVAL_RULES, "timeout_factor", 0.0)
+    clock = {"t": 0.0, "rate": 0.0}
+
+    def sim():
+        clock["t"] += clock["rate"]
+        return clock["t"]
+    ev.sim_clock = sim
+
+    async def run(rate, unit):
+        clock["rate"] = rate
+        ev.watch("INC-9", unit, "ambulance", 1.0)
+        await asyncio.sleep(1.3)
+    asyncio.run(run(0.0, "AMB-P"))      # paused: no simulation time passes
+    assert not [e for e in ev.evaluations.values() if e.trigger == "timeout"]
+    asyncio.run(run(5.0, "AMB-F"))      # fast: 5 simulated seconds per check
+    late = [e for e in ev.evaluations.values() if e.trigger == "timeout"]
+    assert len(late) == 1 and late[0].subject == "ambulance AMB-F"
+
+
 # ---------- End to end over the WebSocket ----------
 def test_outage_response_end_to_end(app):
     with TestClient(app) as client:

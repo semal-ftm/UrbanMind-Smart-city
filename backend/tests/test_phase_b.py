@@ -1,4 +1,5 @@
 """Phase B: Routing, Emergency and Traffic agents, the policy gate, operator approval and execution."""
+import json
 import asyncio
 import time
 
@@ -179,8 +180,10 @@ def test_full_response_with_operator_approval(app_adaptive):
             assert any(e["type"] == "close_road" and e["road"] == 4 for e in executes)
 
             # The browser reports the ambulance on scene.
-            ws.send_json({"type": "unit.event", "data": {"unit": "AMB-NEAR", "incident": inc_id, "event": "arrived"}})
-            until(ws, lambda m: m["type"] == "incident.updated" and m["data"]["incident"]["status"] == "on_scene", 100)
+            # Travel time is reported in simulation seconds (the simulation may run faster than real time).
+            ws.send_json({"type": "unit.event", "data": {"unit": "AMB-NEAR", "incident": inc_id, "event": "arrived", "sim_s": 33.5}})
+            _, arrival = until(ws, lambda m: m["type"] == "incident.updated" and m["data"]["incident"]["status"] == "on_scene", 100)
+            assert any('"actual_s": 33.5' in json.dumps(m) for m in arrival)
             # The assigned unit cannot be given to a second incident.
             ws.send_json({"type": "city.telemetry", "data": units_telemetry()})
             ws.send_json({"type": "incident.create", "data": {"type": "road_accident", "severity": 1,

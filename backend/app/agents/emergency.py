@@ -15,6 +15,7 @@ import math
 from typing import Any, Optional
 
 from ..memory import AgentMemory
+from ..reasoning import RuleEngine, emergency_rules
 from ..runtime import AgentRuntime
 from ..state import CityState
 from .routing import NoRoute, RoutingAgent
@@ -41,6 +42,20 @@ class EmergencyAgent:
                                          for k, v in NEEDS_RULES.items()})
         memory.set_rule("selection", "fastest route travel time among available units of the needed service")
         memory.set_rule("no_double_assignment", True)
+        self.rules = RuleEngine(emergency_rules())
+        memory.set_rule("deductive_rules", [r.describe() for r in self.rules.rules])
+
+    def deduce_needs(self, incident: dict[str, Any]) -> tuple[set, list[dict[str, Any]]]:
+        """Goal formulation by deduction: which services the (confirmed) incident requires, and whether any is missing."""
+        subject = f"incident:{incident['id']}"
+        facts = {(subject, "incident_type", incident["type"]), (subject, "confirmed", True)}
+        for c in incident.get("components") or []:
+            facts.add((f"{subject}:{c['type']}", "incident_type", c["type"]))
+            facts.add((f"{subject}:{c['type']}", "confirmed", True))
+        reg = self._registry_summary()
+        for service, label in UNIT_LABEL.items():
+            facts.add((service, "available_units", reg[label]["available"]))
+        return self.rules.run(facts)
 
     # ---------- registry ----------
     def units(self) -> list[dict[str, Any]]:
@@ -92,6 +107,11 @@ class EmergencyAgent:
         needed = self.needs(incident)
         registry = await self.runtime.tool(self.name, "unit_registry", {"services": needed},
                                            lambda: self._registry_summary(), iid)
+        derived, trace = self.deduce_needs(incident)
+        await self.runtime.trace(self.name, "deductive", f"Which units does {iid} require?", trace, iid,
+                                 {"goal": "a suitable unit on scene as early as possible",
+                                  "requires": sorted({c[2] for c in derived if c[1] == "requires_unit"}),
+                                  "request_more_units": sorted({c[2] for c in derived if c[1] == "request_more_units"})})
         if not needed:
             await self.runtime.message(self.name, "coordinator", "report",
                                        f"No response unit is needed for a {incident['type'].replace('_', ' ')} by the dispatch rules.", iid,
@@ -109,14 +129,15 @@ class EmergencyAgent:
             free = [u for u in self.units() if u["service"] == service and not u["assigned_to"]]
             if not free:
                 await self.runtime.message(self.name, "coordinator", "notice",
-                                           f"No available {UNIT_LABEL[service]}: all are assigned to other incidents.", iid,
-                                           {"service": service})
+                                           f"No available {UNIT_LABEL[service]}: all are assigned to other incidents. Requesting more units (rule E3).", iid,
+                                           {"service": service, "rule": "E3"}, performative="REQUEST", priority=5)
                 continue
             free.sort(key=lambda u: math.hypot(u["x"] - incident["location"]["x"], u["z"] - incident["location"]["z"]))
             candidates = free[:CANDIDATES_PER_SERVICE]
-            await self.runtime.message(self.name, "routing", "request",
-                                       f"Travel times for {len(candidates)} {UNIT_LABEL[service]}(s) to {dest['name']}.", iid,
-                                       {"units": [u["id"] for u in candidates], "destination": dest})
+            query = await self.runtime.message(self.name, "routing", "request",
+                                               f"Travel times for {len(candidates)} {UNIT_LABEL[service]}(s) to {dest['name']}.", iid,
+                                               {"units": [u["id"] for u in candidates], "destination": dest}, performative="QUERY",
+                                               mechanism="request_response", priority=PRIORITY[service])
             await self.runtime.status("routing", "processing", f"Travel times for {UNIT_LABEL[service]}s", incident_id=iid)
             etas = await self.runtime.tool("routing", "routing.eta",
                                            {"units": [u["id"] for u in candidates], "dest_road": dest["road"], "dest_s": dest["s"]},
@@ -124,7 +145,8 @@ class EmergencyAgent:
             reachable = [e for e in etas if e.get("eta_s") is not None]
             await self.runtime.message("routing", self.name, "report",
                                        ("Travel times: " + "; ".join(f"{e['unit']} {e['eta_s']:.0f} s ({e['length_m']:.0f} m)" for e in reachable))
-                                       if reachable else "None of the candidate units can reach the incident.", iid, {"etas": etas})
+                                       if reachable else "None of the candidate units can reach the incident.", iid, {"etas": etas},
+                                       performative="INFORM" if reachable else "FAILURE", in_reply_to=query.id)
             await self.runtime.status("routing", "completed", "Travel times computed", incident_id=iid)
             if not reachable:
                 continue

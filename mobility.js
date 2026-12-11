@@ -73,8 +73,9 @@ function trafficStep(dt){
   const x=r.x1+(r.x2-r.x1)*t,z=r.z1+(r.z2-r.z1)*t;
   let goal=v.speed*(env.weather==='rain'?.75:env.weather==='fog'?.65:1)*(r.major?1:.79);
   if(v.mission&&!v.mission.arrived)goal=Math.max(goal,13)*1.3;   // lights and siren
+  if(typeof incidentSpeedCap==='function')goal=Math.min(goal,incidentSpeedCap(v,x,z));   // stop-and-go at a traffic jam
   const limit=bodyLengths[v.kind]/2+1.2,follow=shownLengths[v.kind]/2+1.2;
-  const lead=(movement.lanes.get(laneKey(r,side,v.lane))||[]).reduce((a,b)=>b!==v&&!b.stored&&b.lane===v.lane&&b.road===r&&b.sign===side&&b.t>v.t&&(!a||b.t<a.t)?b:a,null);
+  const lead=(movement.lanes.get(laneKey(r,side,v.lane))||[]).reduce((a,b)=>b!==v&&!b.stored&&b.lane===v.lane&&b.road===r&&b.sign===side&&b.t>v.t&&(!a||b.t<a.t)&&!(v.mission&&typeof missionPasses==='function'&&missionPasses(v,b))?b:a,null);
   if(lead){
    const gap=(lead.t-v.t)*r.len-follow-shownLengths[lead.kind]/2;goal=Math.min(goal,Math.max(0,gap*.9));
    if(r.w>=20&&left>23&&pos>9&&gap<9&&movement.tick>v.cooldown&&available(r,side,1-v.lane,pos,v,12)){
@@ -91,7 +92,7 @@ function trafficStep(dt){
   }
   const nkey=side===1?r.b:r.a,lock=movement.locks.has(nkey)&&v.claim!==nkey;
   if(v.turn&&left<12){
-   const n=v.turn.r,blocked=!available(n,v.turn.s,n.w>=20?v.lane:0,0,v,limit+1);
+   const n=v.turn.r,blocked=!(typeof missionFinalStretch==='function'&&missionFinalStretch(v))&&!available(n,v.turn.s,n.w>=20?v.lane:0,0,v,limit+1);
    if(blocked||lock)stopGap=Math.min(stopGap,Math.max(0,left-limit-1));
    else if(left<8&&v.claim!==nkey&&(nodes.get(nkey)?.length||0)>2){
     movement.locks.set(nkey,movement.tick+3.5);v.claim=nkey;

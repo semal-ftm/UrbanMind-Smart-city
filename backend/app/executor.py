@@ -182,8 +182,12 @@ class Executor:
         if r is None or r.status not in ("approved",):
             await self._fail(d, "no approved route for the unit")
             return
-        unit = self.emergency.unit(d.params["unit"])
-        if unit:
+        # Units drive around the city while the plan waits for approval. Re-plan from where the unit is now; if it moves
+        # on again before the execution check (only route_start fails), re-plan again (at most three times).
+        for attempt in range(3):
+            unit = self.emergency.unit(d.params["unit"])
+            if not unit:
+                break
             try:
                 dest = r.params["dest"]
                 fresh = await self.runtime.tool("routing", "routing.replan",
@@ -199,6 +203,9 @@ class Executor:
                 await self._fail(d, f"no route from the unit's current position: {exc}")
                 await self._fail(r, "re-planning failed")
                 return
+            bad = [c["rule"] for c in self.gate.check(r, execution=True) if not c["ok"]]
+            if not (bad and set(bad) == {"route_start"}):
+                break
         if not await self._gate_again(d) or not await self._gate_again(r):
             if r.status != "failed":
                 await self._fail(r, "dispatch failed the policy check")
@@ -265,13 +272,28 @@ class Executor:
         if not d:
             return
         if event == "arrived":
-            took = time.time() - d.result["executed_at"]
+            wall = time.time() - d.result["executed_at"]
+            # The browser reports the travel time in simulation seconds, which stays comparable with the predicted ETA
+            # when the operator speeds the simulation up or slows it down. Older clients send nothing: use wall-clock time.
+            sim = data.get("sim_s")
+            took = float(sim) if isinstance(sim, (int, float)) and 0 <= sim < 86400 else wall
             predicted = d.result.get("eta_s") or d.params.get("eta_s")
+            speed_note = f", {wall:.0f} s real time" if abs(took - wall) > 2 else ""
             await self.runtime.message("emergency", "coordinator", "report",
-                                       f"{d.params['label'].capitalize()} {unit} is on scene after {took:.0f} s (predicted {predicted:.0f} s).",
+                                       f"{d.params['label'].capitalize()} {unit} is on scene after {took:.0f} s of simulation time{speed_note} (predicted {predicted:.0f} s).",
                                        incident_id, {"unit": unit, "actual_s": round(took, 1), "predicted_s": predicted})
             self.emergency.memory.episode(f"arrival:{incident_id}:{unit}", {"incident": incident_id, "unit": unit,
                                                                            "predicted_s": predicted, "actual_s": round(took, 1)})
+            # Dispatch outcome memory (Emergency) and route performance memory (Routing).
+            err = (took - predicted) / predicted if predicted else None
+            self.emergency.memory.episode(f"dispatch:{incident_id}:{unit}", {
+                "incident": incident_id, "unit": unit, "service": d.params.get("service"), "outcome": "arrived",
+                "on_time": err is not None and err <= 0.25, "error_pct": round(err * 100, 1) if err is not None else None})
+            r_act = next((a for a in self.for_incident(str(incident_id)) if a.type == "set_route" and a.params.get("unit") == unit), None)
+            if r_act:
+                self.routing.memory.episode(f"route:{unit}:{incident_id}", {
+                    "unit": unit, "incident": incident_id, "length_m": r_act.params.get("length_m"), "predicted_s": predicted,
+                    "actual_s": round(took, 1), "roads": len(r_act.params.get("steps") or []), "reroutes": self._reroutes.get(unit, 0)})
             if self.evaluator:
                 await self.evaluator.arrival(str(incident_id), unit, d.params["label"], d.result.get("eta_s", predicted), took,
                                              d.result.get("eta_raw_s"))
@@ -315,6 +337,25 @@ class Executor:
             await self.runtime.message("routing", "emergency", "report",
                                        f"{unit} left its planned route; new route {fresh['length_m']:.0f} m, ETA {fresh['eta_s']:.0f} s.",
                                        d.incident_id, {"unit": unit, "reroute": n})
+
+    async def reroute_for_closure(self, road_id: int) -> list[str]:
+        """Dynamic adaptation: a road was blocked; re-route every active unit whose remaining route uses it."""
+        done = []
+        for d in [a for a in self.actions.values() if a.type == "dispatch_unit" and a.status == "executed"]:
+            unit = self.emergency.unit(d.params["unit"])
+            r = next((a for a in self.for_incident(d.incident_id) if a.type == "set_route" and a.params.get("unit") == d.params["unit"]), None)
+            if not unit or not r or (d.incident_id, d.params["unit"]) in getattr(self.evaluator, "_arrived", set()):
+                continue
+            steps = [int(s["road"]) for s in r.params.get("steps") or []]
+            if road_id not in steps or road_id == r.params["dest"]["road"]:
+                continue
+            await self.runtime.message("routing", "executor", "request",
+                                       f"Road {road_id} is now blocked and {unit['id']}'s route uses it (rules RT1/RT2): re-route it.",
+                                       d.incident_id, {"road": road_id, "unit": unit["id"]}, performative="REQUEST", priority=5,
+                                       evidence=[f"telemetry:closures:{road_id}"])
+            await self._reroute(d, {"road": unit["road"], "sign": unit["sign"], "t": unit["t"]})
+            done.append(unit["id"])
+        return done
 
     async def release(self, incident_id: str) -> None:
         live = [a for a in self.for_incident(incident_id) if a.status in ("executed", "executing")]

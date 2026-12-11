@@ -59,7 +59,7 @@ function agentTelemetry(){
  const closures=typeof marketWorks!=='undefined'&&marketWorks?.closed&&marketWorks.road?[marketWorks.road.index]:[];
  if(typeof responseClosureList==='function')for(const k of responseClosureList())if(!closures.includes(k))closures.push(k);
  const power=typeof responsePowerState==='function'?responsePowerState():undefined;
- return {sim_time:+(typeof signalClock!=='undefined'?signalClock:0).toFixed(2),vehicles,signals:junctions.map(j=>({id:j.id,phase:j.phase||'',mode:j.mode||'auto'})),closures,power};
+ return {sim_time:+(typeof signalClock!=='undefined'?signalClock:0).toFixed(2),vehicles,signals:junctions.map(j=>({id:j.id,phase:j.phase||'',mode:j.mode||'auto',split:j.split||18})),closures,power};
 }
 
 // ---------- Connection ----------
@@ -103,6 +103,7 @@ function agentHandle(m){
    agentHub.actions=new Map((d.actions||[]).map(a=>[a.id,a]));agentHub.approvalMode=d.approval_mode||'operator';
    agentHub.evaluations=new Map((d.evaluations||[]).map(e=>[e.id,e]));agentHub.knowledge=d.knowledge||null;agentHub.etaCalibration=d.eta_calibration||1;
    agentHub.plans=new Map((d.plans||[]).map(r=>[r.incident_id,r]));agentHub.plannerMode=d.planner_mode||'rcca';agentHub.bench=d.benchmark||null;
+   if(typeof insightHello==='function')insightHello(d);
    for(const ev of d.recent||[])agentRecord(ev,false);
    incidentScenes.clear();
    for(const inc of agentHub.incidents.values()){agentSyncMarker(inc,false);if(inc.status!=='closed')agentAddScene(inc,false);}
@@ -122,6 +123,7 @@ function agentHandle(m){
 function agentRecord(ev,live){
  const d=ev.data||{};
  if(typeof storyLive==='function')storyLive(ev);
+ if(typeof insightRecord==='function'&&insightRecord(ev))return;
  if(ev.incident_id||d.incident_id)agentHub.timeline.push(ev);
  if(agentHub.timeline.length>600)agentHub.timeline.splice(0,agentHub.timeline.length-600);
  if(ev.type==='agent.status')agentHub.agents.set(d.name,d);
@@ -252,7 +254,7 @@ function agentTrigger(){
 function agentRender(){if(agentHub.dirty)return;agentHub.dirty=true;requestAnimationFrame(()=>{agentHub.dirty=false;agentDraw();});}
 // Sections at the top of the monitor: one is shown at a time, so the panel stays short.
 const AGENT_TABS=[['report','New problem'],['problems','Problems'],['story','How solved'],['agents','Agents'],['evaluations','Results'],
- ['messages','Messages'],['timeline','Log'],['tools','Tools'],['memory','Memory']];
+ ['messages','Messages'],['reasoning','Reasoning'],['beliefs','Beliefs'],['knowledge','Knowledge'],['swarm','Swarm'],['timeline','Log'],['tools','Tools'],['memory','Memory']];
 const AGENT_ROLE={vision:'Spots problems in the city',coordinator:'Leads the team and shares out the work',emergency:'Sends ambulances, fire engines and police',
  routing:'Finds the fastest roads',traffic:'Controls traffic lights and closes roads',knowledge:'Knows the city and the safety rules',
  energy:'Handles electricity: generators and power from nearby areas',evaluator:'Checks how well it went, and learns from it'};
@@ -296,7 +298,8 @@ function agentDraw(){
    (closed.length?'<div class="ag-closed"><h3>Closed problems</h3>'+closed.slice(0,8).map(i=>'<div class="ag-crow"><span><b>'+agentEsc(i.id)+'</b> '+agentEsc(AGENT_TYPE_LABEL[i.type])+' · '+agentEsc(i.location.name)+'</span><button class="ag-how" data-story="'+agentEsc(i.id)+'">How solved ›</button></div>').join('')+'</div>':''));
  }
  const body=$('agBody');
- if(tab==='agents')agentSetHtml(body,[...agentHub.agents.values()].map(a=>'<div class="ag-agent"><span class="ag-ico" style="--c:'+(AGENT_STATUS_COL[a.status]||'#94a3b8')+'"><svg viewBox="0 0 24 24">'+(AGENT_ICONS[a.category]||'')+'</svg></span><div class="ag-main"><div class="ag-row"><b>'+agentEsc(a.title)+'</b><span class="ag-st '+agentEsc(a.status)+'">'+agentEsc(AGENT_STATE_WORD[a.status]||a.status)+'</span></div><div class="ag-sub">'+agentEsc(AGENT_ROLE[a.name]||a.agent_type)+'</div>'+(a.task&&a.status!=='idle'?'<div class="ag-sum">Now: '+agentEsc(a.task)+(a.incident_id?' ('+agentEsc(a.incident_id)+')':'')+'</div>':'')+'</div></div>').join(''));
+ if(tab==='agents')agentSetHtml(body,[...agentHub.agents.values()].map(a=>'<div class="ag-agent"><span class="ag-ico" style="--c:'+(AGENT_STATUS_COL[a.status]||'#94a3b8')+'"><svg viewBox="0 0 24 24">'+(AGENT_ICONS[a.category]||'')+'</svg></span><div class="ag-main"><div class="ag-row"><b>'+agentEsc(a.title)+'</b><span class="ag-st '+agentEsc(a.status)+'">'+agentEsc(AGENT_STATE_WORD[a.status]||a.status)+'</span></div><div class="ag-sub">'+agentEsc(AGENT_ROLE[a.name]||a.agent_type)+'<span class="ag-type">'+agentEsc(a.agent_type)+'</span></div>'+(a.task&&a.status!=='idle'?'<div class="ag-sum">Now: '+agentEsc(a.task)+(a.incident_id?' ('+agentEsc(a.incident_id)+')':'')+'</div>':'')+'</div></div>').join(''));
+else if(typeof insightHtml==='function'&&insightHtml(tab,body)){}
  else if(tab==='story')agentSetHtml(body,typeof storyHtml==='function'?storyHtml():'<div class="ag-empty">story.js is missing.</div>');
  else if(tab==='messages')agentSetHtml(body,agentMessagesHtml());
  else if(tab==='timeline'){
@@ -322,8 +325,9 @@ function agentMsgPacket(m){
  const keys=m.data&&typeof m.data==='object'?Object.keys(m.data):[];
  const data=keys.length?JSON.stringify(m.data,null,2):'{}';
  const line=(k,v,cls)=>'<span class="ag-pk">'+pad(k)+'</span>'+(cls?'<span class="'+cls+'">'+v+'</span>':v)+'\n';
- return '<div class="ag-packet" style="--k:'+(AGENT_KIND_COL[m.kind]||'#94a3b8')+'"><div class="ag-row"><span class="ag-kind">'+agentEsc(AGENT_KIND_WORD[m.kind]||m.kind)+'</span><span class="ag-t">'+agentTime(m.ts)+'</span></div>'+
+ return '<div class="ag-packet" style="--k:'+(AGENT_KIND_COL[m.kind]||'#94a3b8')+'"><div class="ag-row"><span class="ag-kind">'+agentEsc(m.performative||AGENT_KIND_WORD[m.kind]||m.kind)+'</span><span class="ag-t">'+agentTime(m.ts)+'</span></div>'+
   '<pre class="ag-pkt">'+line('from',agentEsc(agentTitle(m.sender)),'ag-pv')+line('to',agentEsc(agentTitle(m.recipient)),'ag-pv')+line('type',agentEsc(AGENT_KIND_WORD[m.kind]||m.kind),'ag-pkind')+
+  (m.performative?line('act',agentEsc(m.performative),'ag-pkind')+line('via',agentEsc((m.mechanism||'').replace(/_/g,' '))+(m.topic?' (topic '+agentEsc(m.topic)+')':''))+line('priority',agentEsc(m.priority))+line('version','v'+agentEsc(m.state_version))+(m.evidence&&m.evidence.length?line('evidence',agentEsc(m.evidence.join(', '))):'')+(m.in_reply_to?line('reply to',agentEsc(m.in_reply_to)):''):'')+
   (m.incident_id?line('problem',agentEsc(m.incident_id)):'')+line('message','"'+agentEsc(m.content)+'"','ag-pc')+
   '<span class="ag-pk">'+pad('details')+'</span>'+(keys.length?'<details data-msg="'+agentEsc(m.id)+'"'+(open?' open':'')+'><summary>{ '+agentEsc(keys.join(', '))+' }</summary>'+agentEsc(data)+'</details>':'{ }')+'</pre></div>';
 }
@@ -447,8 +451,8 @@ async function agentLoadMemory(){
  agentHub.memAgent=agent;out.textContent='Loading...';
  try{
   const r=await fetch(agentHub.url+'/api/memory/'+encodeURIComponent(agent)+(inc?'?incident_id='+encodeURIComponent(inc):''));
-  const m=await r.json(),block=(k,v)=>'<details'+(k==='working'?' open':'')+'><summary>'+({working:'Now (this problem)',episodic:'Past problems',semantic:'Facts',procedural:'What it learned'}[k]||k)+(Array.isArray(v)?' ('+v.length+')':'')+'</summary><pre>'+agentEsc(JSON.stringify(v,null,1)).slice(0,5000)+'</pre></details>';
-  out.className='';out.innerHTML=block('working',m.working)+block('episodic',m.episodic)+block('semantic',m.semantic)+block('procedural',m.procedural);
+  const m=await r.json(),block=(k,v)=>'<details'+(k==='working'?' open':'')+'><summary>'+({working:'Now (this problem) - short-term',short_term:'Recent observations - short-term',episodic:'Past problems - long-term (episodic)',semantic:'Facts - long-term (semantic)',procedural:'What it learned - long-term (procedural)'}[k]||k)+(Array.isArray(v)?' ('+v.length+')':'')+'</summary><pre>'+agentEsc(JSON.stringify(v,null,1)).slice(0,5000)+'</pre></details>';
+  out.className='';out.innerHTML=block('working',m.working)+block('short_term',m.short_term||[])+block('episodic',m.episodic)+block('semantic',m.semantic)+block('procedural',m.procedural);
  }catch(err){out.textContent='Could not load the memory: '+err.message;}
 }
 function agentBuildPanel(){
@@ -604,8 +608,114 @@ function agentAddScene(inc,live){
   if(v.road!==p.road)continue;const prog=v.sign===1?p.s:p.road.len-p.s;if(Math.abs(prog-v.t*p.road.len)<14)scene.ignore.add(v);
  }
  incidentScenes.set(inc.id,scene);
+ agentQueueStart(scene);
 }
-function agentRemoveScene(id){incidentScenes.delete(id);}
+function agentRemoveScene(id){const sc=incidentScenes.get(id);if(sc)agentQueueRelease(sc);incidentScenes.delete(id);}
+
+// ---------- Queues of real vehicles at a traffic jam or behind a crash ----------
+// A jam injected by the operator must look like one: vehicles are added to the simulation (they are real fleet
+// members, so the backend sees them in telemetry and the Traffic Agent measures the density), queued on every road
+// leading into the jam, and traffic near the jam moves stop-and-go. Behind a crash, a shorter queue waits in the
+// blocked lane. When the problem is closed the queue drives away and the extra vehicles leave the simulation.
+const AGENT_QUEUE_MODELS=[['car','sedan'],['car','hatchback'],['car','SUV'],['car','city taxi'],['rickshaw','rickshaw'],['bike','motorcycle'],
+ ['van','delivery van'],['bus','city bus'],['truck','truck'],['car','sedan'],['rickshaw','motorcycle rickshaw'],['bike','motorcycle']];
+const AGENT_QUEUE_COLORS=['#e5ddc9','#9eafbd','#ac5145','#59899c','#bc9955','#4c605c','#d2c6b4','#2f3a45','#c9c2b0'];
+let agentQueueSerial=0;
+function agentQueueRng(seed){let t=seed>>>0;return ()=>{t=(t+0x6D2B79F5)>>>0;let x=Math.imul(t^t>>>15,t|1);x^=x+Math.imul(x^x>>>7,x|61);return ((x^x>>>14)>>>0)/4294967296;};}
+// Lanes leading into a point: [road, sign, stop position along the travel direction].
+function agentQueueApproaches(cx,cz,own,ownS){
+ const out=[],usable=r=>r&&r.w>=8&&r.len>=12&&!r.bridge&&!(r.kind||'').startsWith('parking');
+ if(usable(own)){
+  const travel1=ownS,travel2=own.len-ownS;
+  if(travel1>20&&travel2>20){                       // the point is inside the road: queue from both sides
+   if(!own.oneWay||own.oneWay===1)out.push([own,1,travel1-8]);
+   if(!own.oneWay||own.oneWay===-1)out.push([own,-1,travel2-8]);
+  }
+ }
+ for(const r of roads){
+  if(!usable(r))continue;
+  for(const [ex,ez,sign] of [[r.x2,r.z2,1],[r.x1,r.z1,-1]]){
+   if(Math.hypot(ex-cx,ez-cz)>38||(r.oneWay&&r.oneWay!==sign))continue;
+   if(out.some(q=>q[0]===r&&q[1]===sign))continue;
+   out.push([r,sign,r.len-7]);
+  }
+ }
+ return out.slice(0,6);
+}
+function agentQueueFill(scene,lanes,count,seed){
+ const rng=agentQueueRng(seed),made=[];let i=0;
+ const fill=lanes.map(([r,sign,stop])=>({r,sign,pos:[stop,stop],lanes:r.w>=20?2:1}));
+ for(let guard=0;made.length<count&&guard<count*6&&fill.length;guard++){
+  const q=fill[i++%fill.length],lane=q.lanes===2&&rng()<.5?1:0,[kind,model]=AGENT_QUEUE_MODELS[Math.floor(rng()*AGENT_QUEUE_MODELS.length)];
+  const len=shownLengths[kind]||8,pos=q.pos[lane]-len/2;
+  if(pos<len/2+2)continue;
+  q.pos[lane]=pos-len/2-2.2-rng()*1.6;
+  if(!available(q.r,q.sign,lane,pos,null,len/2+1.5))continue;
+  const speed=(7+rng()*6)*(kind==='truck'?.74:kind==='bike'?1.08:1);
+  const v={id:'Q-'+String(++agentQueueSerial).padStart(4,'0'),kind,model,service:null,road:q.r,t:pos/q.r.len,sign:q.sign,lane,laneBlend:lane,
+   speed,velocity:0,cooldown:0,color:AGENT_QUEUE_COLORS[Math.floor(rng()*AGENT_QUEUE_COLORS.length)],queueOf:scene.id};
+  cars.push(v);useLane(v);made.push(v);
+ }
+ if(made.length&&typeof activity!=='undefined')activity.all=null;
+ return made;
+}
+function agentQueueStart(scene){
+ if(typeof cars==='undefined'||typeof roads==='undefined'||typeof available!=='function')return;
+ scene.queue=scene.queue||[];
+ for(const [n,p] of scene.parts.entries()){
+  if(!p.road)continue;
+  const seed=[...scene.id].reduce((a,c)=>a*31+c.charCodeAt(0),7)+n;
+  if(p.type==='traffic_congestion'){
+   p.jam={x:p.x??p.cx,z:p.z??p.cz};
+   p.lanes=agentQueueApproaches(p.jam.x,p.jam.z,p.road,p.s);
+   p.target=Math.min(48,14+scene.sev*7);
+   scene.queue.push(...agentQueueFill(scene,p.lanes,p.target,seed));
+  }else if(p.type==='road_accident'){
+   const stop=(p.side===1?p.s:p.road.len-p.s)-9;
+   if(stop>15)scene.queue.push(...agentQueueFill(scene,[[p.road,p.side,stop]],4+scene.sev*2,seed));
+  }
+ }
+}
+// Keeps a jam dense while it is open (vehicles that got through are replaced at the back of the queue) and
+// removes queue vehicles once the problem is closed and they have driven well away.
+function agentQueueTick(){
+ const now=performance.now();if(now-(agentQueueTick.at||0)<1500)return;agentQueueTick.at=now;
+ for(const scene of incidentScenes.values())for(const [n,p] of scene.parts.entries()){
+  if(p.type!=='traffic_congestion'||!p.jam||!p.lanes)continue;
+  const near=scene.queue.filter(v=>Math.hypot(curveAt(v).p[0]-p.jam.x,curveAt(v).p[2]-p.jam.z)<130).length;
+  if(near<p.target*.7){
+   const back=p.lanes.map(([r,sign])=>{const lane=(movement.lanes.get(laneKey(r,sign,0))||[]).filter(v=>v.road===r&&v.sign===sign);
+    const last=lane.reduce((m,v)=>Math.min(m,v.t*r.len),r.len-7);return [r,sign,last-4];}).filter(q=>q[2]>14);
+   scene.queue.push(...agentQueueFill(scene,back,Math.min(8,p.target-near),Date.now()+n));
+  }
+ }
+ const gone=agentQueueTick.leaving||[];if(!gone.length)return;
+ const drop=new Set(gone.filter(v=>{const p=curveAt(v).p;return Math.hypot(p[0]-v.leaveFrom[0],p[2]-v.leaveFrom[1])>140||now-v.leaveAt>90000;}));
+ if(!drop.size)return;
+ for(let i=cars.length-1;i>=0;i--)if(drop.has(cars[i]))cars.splice(i,1);
+ agentQueueTick.leaving=gone.filter(v=>!drop.has(v));
+ if(typeof activity!=='undefined')activity.all=null;
+}
+function agentQueueRelease(scene){
+ if(!scene.queue||!scene.queue.length)return;
+ const now=performance.now();
+ for(const v of scene.queue){const p=curveAt(v).p;v.leaveFrom=[p[0],p[2]];v.leaveAt=now;v.queueOf=null;}
+ agentQueueTick.leaving=(agentQueueTick.leaving||[]).concat(scene.queue);scene.queue=[];
+}
+// Called by trafficStep: near an open jam traffic moves stop-and-go at walking pace; emergency units on a
+// mission push through slowly.
+function incidentSpeedCap(v,x,z){
+ if(!incidentScenes.size)return Infinity;
+ let cap=Infinity;
+ for(const scene of incidentScenes.values())for(const p of scene.parts){
+  if(p.type!=='traffic_congestion'||!p.jam)continue;
+  const d=Math.hypot(x-p.jam.x,z-p.jam.z);if(d>85)continue;
+  if(v.mission&&!v.mission.arrived){cap=Math.min(cap,6);continue;}
+  const wave=.55+.45*Math.sin(movement.tick*.9-d*.12);           // stop-and-go waves travelling back through the queue
+  cap=Math.min(cap,Math.max(0,(.4+d*.045)*wave*(1.15-scene.sev*.07)));
+ }
+ return cap;
+}
 // Phase C: an outage incident (alone or inside a compound emergency) takes its zone's supply down in this simulation.
 function agentPowerFaults(inc){
  if(typeof responsePowerFault!=='function')return;
@@ -634,6 +744,7 @@ function agentLyingPerson(out,x,y,z,rot,cloth,skin){
 function drawIncidents(out){
  if(typeof responseDraw==='function')responseDraw(out);
  if(typeof storyDraw==='function')storyDraw(out);
+ agentQueueTick();
  if(!incidentScenes.size)return;
  const T=performance.now()/1000,VS=typeof vehicleScale==='number'?vehicleScale:1,PS=typeof peopleScale==='number'?peopleScale:1;
  const ease=x=>x<=0?0:x>=1?1:1-(1-x)**3;
